@@ -54,10 +54,11 @@ def handle_trading_days(params: TradingDaysInput) -> list[str]:
     options = _build_options(params)
     formula = build_tdays_formula(params.begin_date, params.end_date, options)
 
+    # Same anchor strategy as WSS — A1 hangs after a WSD spill nearby.
     block = evaluate_spill(
         formula,
-        address="A1",
-        expected_rows=20_000,  # 100 yrs * 250 td/yr
+        address="J10",
+        expected_rows=20_000,
         expected_cols=2,
         timeout_s=30.0,
         session=get_session(),

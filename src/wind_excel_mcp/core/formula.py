@@ -41,8 +41,18 @@ _PLACEHOLDER_PATTERNS = (
     re.compile(r"^\s*$"),  # truly empty
 )
 
-# Substrings that indicate Wind reported a logical error (not a transient state)
-_WIND_ERROR_SUBSTRS = ("参数错误", "无权限", "权限不足", "无数据", "no authority", "no permission")
+# Substrings that indicate Wind reported a logical error (not a transient state).
+# Order: most-specific first.
+_WIND_ERROR_SUBSTRS = (
+    "无法读取数据",      # 'Cannot read data!' — function not in account's subscription
+    "参数错误",
+    "无此数据权限",       # 'No data permission' — for this specific code
+    "无权限",
+    "权限不足",
+    "无数据",
+    "no authority",
+    "no permission",
+)
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -106,21 +116,32 @@ def poll_until_ready(
     *,
     timeout_s: float = 30.0,
     poll_interval: float = 0.2,
-    initial_wait: float = 0.0,
+    initial_wait: float = 0.3,
+    confirm_reads: int = 2,
 ) -> str:
     """Block until cell becomes 'ready' or 'error', or timeout.
 
     Returns the final cell .api.Text. Raises FormulaError on Excel-error
     text; raises FormulaTimeout if it never leaves the pending state.
 
-    `initial_wait` lets EDB callers sleep for the known network latency
-    before starting to poll (saves COM round-trips).
+    `initial_wait` defaults to 0.3s — needed because `CalculateFull` is
+    asynchronous; reading cell.api.Text immediately after may return the
+    stale pre-recalc value (a previous formula's spill data) before Excel
+    has even started evaluating the new formula. EDB callers should pass
+    a larger value (~1.5s) for the known network latency.
+
+    `confirm_reads` requires N consecutive matching 'ready' classifications
+    before returning, to guard against the same stale-cache race. The
+    default 2 reads ≈ 200ms apart adds ~200ms latency in the happy path
+    but eliminates a class of phantom-success failures.
     """
     if initial_wait > 0:
         time.sleep(initial_wait)
     deadline = time.monotonic() + timeout_s
     last_text = ""
     interval = poll_interval
+    ready_streak = 0
+    last_ready_text = None
     while time.monotonic() < deadline:
         try:
             text = cell.api.Text
@@ -130,10 +151,19 @@ def poll_until_ready(
             continue
         kind = _classify_cell_text(text)
         last_text = text
-        if kind == "ready":
-            return text
         if kind == "error":
             raise FormulaError(cell.formula, text)
+        if kind == "ready":
+            if last_ready_text == text:
+                ready_streak += 1
+            else:
+                ready_streak = 1
+                last_ready_text = text
+            if ready_streak >= confirm_reads:
+                return text
+        else:
+            ready_streak = 0
+            last_ready_text = None
         time.sleep(interval)
         interval = min(interval * 1.5, 1.0)  # backoff
     raise FormulaTimeout(

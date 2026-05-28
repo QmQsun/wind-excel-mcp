@@ -88,9 +88,27 @@ class ExcelSession:
         return self._scratch_sht
 
     def clear_scratch(self) -> None:
-        """Wipe the scratch sheet contents (used between calls if needed)."""
+        """Wipe the scratch sheet contents AND formats AND dynamic-array state.
+
+        Plain xlwings .clear() leaves cached calc-chain references that can
+        cause Wind UDFs to broadcast a scalar across a pre-allocated range
+        instead of properly spilling. The COM `Cells.ClearContents` +
+        `Cells.ClearFormats` combo (== UI "Clear All") makes spill arrays
+        re-evaluate cleanly on next CalculateFull. Brief sleep after lets
+        Excel's calc engine settle before the next formula write.
+        """
+        import time as _time
         with self._mu:
-            self._scratch_sht.clear()  # type: ignore[union-attr]
+            sht = self._scratch_sht
+            assert sht is not None
+            try:
+                sht.api.Cells.ClearContents()
+                sht.api.Cells.ClearFormats()
+                sht.api.Cells.ClearComments()
+            except Exception:
+                # Fall back to xlwings .clear() if any COM method missing
+                sht.clear()
+            _time.sleep(0.15)
 
     @contextmanager
     def manual_calc(self):

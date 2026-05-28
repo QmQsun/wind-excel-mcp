@@ -26,12 +26,16 @@ def handle_estimates(params: EstimatesInput) -> list[dict]:
         session=get_session(),
     )
 
+    # WSS spills (N_codes × N_fields) with no code column — align by index
     out = []
-    for r in rows:
-        if not r or r[0] is None:
+    for i, code in enumerate(codes):
+        if i >= len(rows):
+            break
+        r = rows[i]
+        if not r:
             continue
-        d = {"code": str(r[0]).strip()}
-        for i, f in enumerate(fields):
-            d[f] = _safe_num(r[i + 1] if i + 1 < len(r) else None)
+        d = {"code": code}
+        for j, f in enumerate(fields):
+            d[f] = _safe_num(r[j] if j < len(r) else None)
         out.append(d)
     return out

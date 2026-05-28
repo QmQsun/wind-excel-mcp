@@ -55,24 +55,32 @@ def handle_snapshot(params: SnapshotInput) -> list[dict]:
     formula = build_wss_formula(codes, fields, params.options)
     sess = get_session()
 
+    # Anchor at a deep cell — A1 routinely shares calc-chain context with
+    # WSD's prior spill and hangs at 'Fetching...' indefinitely. Empirically
+    # H10 with a ClearAll-wiped scratch sheet evaluates within a second.
     rows = evaluate_spill(
         formula,
-        address="A1",
+        address="H10",
         expected_rows=max(20, len(codes) + 5),
-        expected_cols=len(fields) + 2,
+        expected_cols=len(fields) + 1,  # WSS spills field values only, no code col
         timeout_s=45.0,
         session=sess,
     )
     if not rows:
         return []
 
+    # Wind Excel WSS spills a (N_codes × N_fields) grid with NO code column —
+    # the row position implicitly maps to the input code order. Align by index.
     out: list[dict] = []
-    for r in rows:
-        if not r or r[0] is None:
+    for i, code in enumerate(codes):
+        if i >= len(rows):
+            break
+        r = rows[i]
+        if not r:
             continue
-        d: dict[str, Any] = {"code": str(r[0]).strip()}
-        for i, f in enumerate(fields):
-            v = r[i + 1] if i + 1 < len(r) else None
+        d: dict[str, Any] = {"code": code}
+        for j, f in enumerate(fields):
+            v = r[j] if j < len(r) else None
             d[f] = _safe_num(v)
         out.append(d)
     return out

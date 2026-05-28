@@ -1,11 +1,20 @@
 """wind_get_realtime handler — uses RTD (NOT WSQ — WSQ is #NAME? on this Wind tier).
 
-Wind exposes realtime quotes in Excel via `=RTD("wdf.rtq",,code,field)`. This
-is a DIFFERENT licensing channel from WSQ. RTD is what works on the
-Excel-only license tier.
+Wind exposes realtime quotes in Excel via `=RTD("wdf.rtq",,code,field)`. RTD is
+a different licensing channel from WSQ; it's what works on the Excel-only tier.
 
-Field-name mapping: callers pass Wind's `rt_*` mnemonics (rt_last, rt_chg,
-rt_pct_chg, rt_vol, rt_amt) which we map to RTD topic field names.
+Field-name vocabulary confirmed by 2026-05-29 live probe against 600030.SH:
+
+  Working (return numeric values):
+    LastPrice, Open, High, Low, PreClose, Change, Volume, Amount
+
+  NOT working (return a clock string like '06:10:40' = update timestamp):
+    Bid* / Ask* / BidVol* / AskVol* (level-2 data not in this RTD license)
+    PctChange / Change% / etc.  (no percent-change field — must compute)
+    Settle / PreSettle, OpenInterest, TickTime, Status, etc.
+
+So for `rt_pct_chg` we compute it client-side as
+`100 * (LastPrice - PreClose) / PreClose`.
 """
 from __future__ import annotations
 
@@ -21,32 +30,32 @@ from ..core.validators import validate_wind_codes
 from ..models.inputs import RealtimeInput
 
 
-# Mapping from Wind `rt_*` field names → RTD topic field names.
-# Wind documents two parallel naming conventions; RTD names are CamelCase.
-# Extend this table as more fields are confirmed against the live feed.
-RTD_FIELD_MAP: dict[str, str] = {
+# Wind `rt_*` mnemonic → confirmed RTD topic field name.
+# None means "no native RTD field" — compute or report unavailable.
+RTD_FIELD_MAP: dict[str, str | None] = {
     "rt_last":      "LastPrice",
-    "rt_close":     "LastPrice",     # alias
+    "rt_close":     "LastPrice",   # alias
     "rt_open":      "Open",
     "rt_high":      "High",
     "rt_low":       "Low",
     "rt_preclose":  "PreClose",
     "rt_chg":       "Change",
-    "rt_pct_chg":   "PctChange",
     "rt_vol":       "Volume",
     "rt_amt":       "Amount",
-    "rt_bid1":      "Bid1",
-    "rt_bid2":      "Bid2",
-    "rt_bid3":      "Bid3",
-    "rt_bid4":      "Bid4",
-    "rt_bid5":      "Bid5",
-    "rt_ask1":      "Ask1",
-    "rt_ask2":      "Ask2",
-    "rt_ask3":      "Ask3",
-    "rt_ask4":      "Ask4",
-    "rt_ask5":      "Ask5",
-    "rt_bsize1":    "BidVol1",
-    "rt_asize1":    "AskVol1",
+    # Computed client-side from LastPrice + PreClose:
+    "rt_pct_chg":   None,
+    # Not in this RTD license:
+    "rt_bid1":      None,  "rt_bid2": None, "rt_bid3": None, "rt_bid4": None, "rt_bid5": None,
+    "rt_ask1":      None,  "rt_ask2": None, "rt_ask3": None, "rt_ask4": None, "rt_ask5": None,
+    "rt_bsize1":    None,
+    "rt_asize1":    None,
+}
+
+
+# Fields we must subscribe to in order to compute the derived ones.
+# E.g. rt_pct_chg needs both rt_last and rt_preclose.
+DERIVED_DEPS: dict[str, tuple[str, ...]] = {
+    "rt_pct_chg": ("rt_last", "rt_preclose"),
 }
 
 
@@ -66,6 +75,10 @@ def _safe(v: Any) -> Any:
         s = v.strip()
         if not s:
             return None
+        # RTD returns clock-time strings ('HH:MM:SS') for fields it doesn't
+        # support — treat as None.
+        if len(s) == 8 and s.count(":") == 2:
+            return None
         try:
             return float(s)
         except ValueError:
@@ -76,30 +89,68 @@ def _safe(v: Any) -> Any:
 def handle_realtime(params: RealtimeInput) -> list[dict]:
     codes = _coerce_codes_list(params.codes)
     in_fields = expand_fields(params.fields)
-    rtd_fields = [RTD_FIELD_MAP.get(f, f) for f in in_fields]
+
+    # Resolve which RTD topics we actually need to subscribe to.
+    # For derived fields, include all dependencies in the subscription set.
+    needed_rtd_fields: list[str] = []  # in order, deduped
+    seen: set[str] = set()
+    for f in in_fields:
+        if f in DERIVED_DEPS:
+            for dep in DERIVED_DEPS[f]:
+                tgt = RTD_FIELD_MAP.get(dep)
+                if tgt and tgt not in seen:
+                    seen.add(tgt)
+                    needed_rtd_fields.append(tgt)
+        else:
+            tgt = RTD_FIELD_MAP.get(f, f)  # unknown → pass through, user gets None
+            if tgt and tgt not in seen:
+                seen.add(tgt)
+                needed_rtd_fields.append(tgt)
 
     sess = get_session()
     sht = sess.scratch
     sess.clear_scratch()
 
-    # Build a (rows × cols) grid: one row per code, one col per field.
-    # Cell address pattern: (i+1, j+1) — A1 reserved as a marker.
+    # Grid: row i = code i, col 1 = code label, cols 2.. = RTD field values
     with sess.manual_calc():
         for i, code in enumerate(codes):
-            sht.range((i + 1, 1)).value = code  # label column
-            for j, rtd_field in enumerate(rtd_fields):
+            sht.range((i + 1, 1)).value = code
+            for j, rtd_field in enumerate(needed_rtd_fields):
                 addr = sht.range((i + 1, j + 2)).address
                 write_cell(sht, addr, build_rtd_formula(code, rtd_field))
         sess.calculate_full()
 
-    # RTD ticks asynchronously; data arrives shortly after subscribe.
+    # RTD subscriptions take ~0.5-1.5s to first tick.
     time.sleep(1.5)
 
-    out: list[dict] = []
+    # Read the raw RTD values back, keyed by RTD field name
+    raw: list[dict[str, Any]] = []
     for i, code in enumerate(codes):
         row: dict[str, Any] = {"code": code}
-        for j, in_field in enumerate(in_fields):
+        for j, rtd_field in enumerate(needed_rtd_fields):
             v = sht.range((i + 1, j + 2)).value
-            row[in_field] = _safe(v)
+            row[rtd_field] = _safe(v)
+        raw.append(row)
+
+    # Project requested fields back, computing derived ones
+    out: list[dict] = []
+    for i, code in enumerate(codes):
+        rr = raw[i]
+        row: dict[str, Any] = {"code": code}
+        for f in in_fields:
+            if f == "rt_pct_chg":
+                last = rr.get("LastPrice")
+                prev = rr.get("PreClose")
+                if isinstance(last, (int, float)) and isinstance(prev, (int, float)) and prev:
+                    row[f] = 100.0 * (last - prev) / prev
+                else:
+                    row[f] = None
+            else:
+                tgt = RTD_FIELD_MAP.get(f)
+                if tgt is None:
+                    # Unsupported on this RTD tier
+                    row[f] = None
+                else:
+                    row[f] = rr.get(tgt)
         out.append(row)
     return out

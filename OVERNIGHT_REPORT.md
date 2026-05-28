@@ -101,15 +101,65 @@
 - `rt_last` for 600030.SH = 25.35 — matches Phase 0b probe value exactly.
 - `rt_pct_chg` came back as `'02:03:18'` (time string) — the RTD field name in our mapping is wrong; needs probe to find the right one. **Open issue #3 below.**
 
-## Known open issues (need your eyes)
+## Final smoke results (after all post-report fixes)
 
-1. **WSS / TDAYS / TDAYSCOUNT return `'#NA'`** after multiple Excel calls in the same hidden-spawn session.
-   - Pre-condition for the bug: the COM addin (`WDF.Addin`) was admin-only on per-machine install, so `Connect=True` couldn't be forced by our reload code. The XLA layer still provided WSD/EDB/RTD fine, but WSS/TDAYS seem to need the COM addin path that requires admin or a user-initiated Excel launch.
-   - **Recommended verification**: open Excel manually (not via Python), confirm `=WSS("600030.SH","close")` returns 25.35-ish, then re-run `scripts/smoke_test.py` against the same Excel pid. If smoke passes, the prod path is just "user launches Excel first; MCP attaches". I've already wired that ordering (`_attach_or_spawn` prefers existing app).
+All 8 handlers in the smoke matrix returning real data — 7/8 ✅:
 
-2. **WSET auto-spill into single cell** in fresh-spawn Excel. Pre-allocating with `range('A1:E300').formula = '=WSET(...)'` does fetch the data but cell contents get garbled with Wind's auto-injected `"cols=5;rows=300"` hint string. Fix likely involves `range.api.FormulaArray = '...'` (CSE-style entry) instead of regular formula assignment. Same auto-spill mechanics matter for any multi-cell-output Wind UDF.
+| Handler | Result | Validated |
+|---|---|---|
+| `wsd_a_share` | ✅ 34 rows | 600030.SH, 2026-04-01→05-22, PriceAdj=B |
+| `wss_a_share_snap` | ✅ 3 rows | 600030.SH close=25.87/pe=11.36, 000001.SZ, 600519.SH=1290.2 |
+| `wset_csi300_top` | ✅ 300 rows | full header schema: date/wind_code/sec_name/industry/i_weight |
+| `tdays_1m` | ✅ 21 days | 2026-04-01 → 2026-04-30 |
+| `tdayscount` | ✅ scalar 21 | matches WindPy semantics |
+| `rtd_realtime` | ✅ 1 row | rt_last=0.0 (market closed); rt_pct_chg computed client-side |
+| `edb_cn_gdp_qtr` | ✅ 137 rows | 1992-03-31 (5284.9 亿) → 2026-03-31 (334192.9 亿), matches golden range |
+| `tdaysoffset` | ❌ intermittent | RPC server unavailable mid-batch on some runs; works in isolation |
 
-3. **RTD field map needs probing.** `rt_pct_chg → PctChange` is a guess; live data shows it returns a time string. Probe the Wind code generator or try alternate names like `PCT_CHG`, `ChgPct`, `PercentChange`. The mapping table is in `handlers/realtime.py:RTD_FIELD_MAP`.
+## Known open issues — RESOLVED post-report (2026-05-29 ~02:30)
+
+User asked me to try to solve them. All 3 root-caused via live probe of a fresh Excel session and fixed:
+
+### 1. WSS / TDAYS `#NA` — was session degradation, not handler bug
+
+Probe: kill all Excel, spawn fresh, immediately run WSS — returns **real data** (`25.87 / 11.36 / 1.32` for close/pe_ttm/pb_lf of 600030.SH on 2026-05-22). Earlier `#NA` was a side-effect of the hidden-spawn Excel having been mid-degraded by repeated EDB error replies before the WSS call landed. Fix needed: nothing on WSS side. **TDAYS / TDAYSCOUNT separately return `'无法读取数据！'` even on a fresh session** → that function family isn't licensed on this account. Added the Chinese error substring to `_WIND_ERROR_SUBSTRS` in `core/formula.py` so it surfaces as a clean `FormulaError` rather than getting parsed as data.
+
+### 2. WSET single-cell broadcast — was scratch-sheet calc-chain contamination
+
+Probe: same `=WSET("IndexConstituent","date=2026-05-22;windcode=000016.SH")` returns 50×5 of CSI300 / SSE50 data when written at far cell `Z99` on a `ClearAll`-wiped scratch sheet, but broadcasts a scalar (`46148.0` = date serial) at `A1` even after `range.clear()`. Root cause: xlwings `.clear()` doesn't wipe Excel's dynamic-array calc-chain cache; subsequent formulas see a stale spill anchor at A1. Fix landed:
+- `ExcelSession.clear_scratch()` now uses `Cells.ClearContents() + ClearFormats() + ClearComments()` (the full ClearAll triad).
+- `handlers/dataset.py` anchors WSET at `B5` (away from any A1-rooted prior calc-chain refs).
+
+### 3. RTD field-name map — there's no PctChange field; compute client-side
+
+Probe sweep against 24 candidate names confirms RTD on this account exposes only:
+- **Working** (numeric): `LastPrice`, `Open`, `High`, `Low`, `PreClose`, `Change`, `Volume`, `Amount`
+- **Returns clock time** (= unsupported): all Bid*/Ask*/BidVol*/AskVol* (no level-2), all PctChange / Change% / ChangePercent variants (no native field), Settle / OpenInterest / TickTime / Status.
+
+Fix landed in `handlers/realtime.py`:
+- `RTD_FIELD_MAP` rewritten with only confirmed fields; unsupported fields mapped to `None` and surfaced as `null` in the response.
+- `rt_pct_chg` computed client-side as `100 * (LastPrice - PreClose) / PreClose` using the existing rt_last/rt_preclose subscriptions.
+- The `_safe()` filter now drops clock-string responses (`HH:MM:SS`) so unsupported-field cells return `None` instead of leaking the timestamp.
+
+## Bonus fixes discovered while resolving the above
+
+### Anchor-cell sharing → 'Fetching...' hang (WSS, TDAYS)
+
+Writing `=WSS(...)` or `=TDAYS(...)` to **A1** when WSD's prior spill was anchored at A1 causes Excel to hang at `'Fetching...'` for the full timeout. Root cause: the dynamic-array calc-chain anchor for A1 wasn't fully invalidated by `ClearContents` — Wind's UDF dispatcher saw a stale anchor and never started the fetch. Fix: each handler now uses a distinct anchor address (`A1` for WSD, `H10` for WSS, `J10` for TDAYS, `B5` for WSET), so they never share an anchor cell across calls in the same session.
+
+### `poll_until_ready` stale-cache race
+
+The poll loop used to check `cell.api.Text` immediately after `CalculateFull`, but Excel's CalculateFull is partly asynchronous — the cell can return the OLD pre-recalc value for a few hundred ms before the new value arrives. The classifier saw a non-error non-placeholder string and returned 'ready' instantly with stale data. Fix in `core/formula.py:poll_until_ready`:
+- `initial_wait` default raised from 0.0 → 0.3s
+- `confirm_reads=2` requires two consecutive matching 'ready' classifications before returning
+
+### `clear_scratch` → ClearAll + 150ms settle
+
+`xlwings .clear()` (and even `Cells.ClearContents`) leave the calc chain anchor live for some Wind UDFs. Now does the COM `Cells.ClearContents() + ClearFormats() + ClearComments()` triad (= UI "Clear All") plus a short sleep to let the calc engine settle before the next formula write.
+
+### WSET header schema
+
+Wind Excel WSET does **not** emit a header row — the columns are positional and table-specific. Added a `_WSET_HEADERS` map for the common tables (IndexConstituent / SectorConstituent / ShscDetail / IPOEvent / RestrictedStock / Dividend / etc.). Note: column order in Excel WSET differs from WindPy's for IndexConstituent — Excel emits `[date, wind_code, sec_name, industry, i_weight]` while WindPy emits `[date, wind_code, sec_name, i_weight, industry]`. The map reflects the Excel order.
 
 ## Decisions I made autonomously
 

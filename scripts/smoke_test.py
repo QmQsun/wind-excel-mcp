@@ -87,6 +87,9 @@ def _run(name: str, fn, only: set[str] | None) -> None:
         print(f"  ❌ {type(e).__name__} ({dt:.1f}s): {e}")
         if os.environ.get("SMOKE_VERBOSE"):
             traceback.print_exc()
+    # Inter-call breathing room — Wind backend can rate-limit / get confused
+    # by back-to-back rapid calls. 0.5s pause is invisible to a user.
+    time.sleep(0.5)
 
 
 def main() -> int:
@@ -190,11 +193,17 @@ def main() -> int:
     ), only)
 
     # ── EDB (the trophy) ─────────────────────────────────────────────────
-    _run("edb_cn_gdp", lambda: handle_macro(
+    # M5567876 = China GDP current price; confirmed accessible on this Wind
+    # account by the wizard-replica probe. M001620326 returns "无此数据权限"
+    # so use it sparingly to validate the error path, not the happy path.
+    _run("edb_cn_gdp_qtr", lambda: handle_macro(
         MacroInput(
-            codes="M001620326",
+            codes="M5567876",
             begin_date="2024-01-01",
             end_date="2026-05-23",
+            names=["中国:GDP:现价:当季值"],
+            units=["亿元"],
+            freqs=[5],
         )
     ), only)
 
