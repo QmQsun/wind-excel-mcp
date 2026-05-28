@@ -72,14 +72,16 @@ def handle_trading_days(params: TradingDaysInput) -> list[str]:
 def handle_date_offset(params: DateOffsetInput) -> str:
     options = _build_options(params)
     formula = build_tdaysoffset_formula(params.offset, params.begin_date, options)
-    val = evaluate_scalar(formula, address="A1", timeout_s=15.0, session=get_session())
+    # Anchor at L10 — distinct from WSD (A1), WSS (H10), WSET (B5), TDAYS (J10),
+    # TDAYSCOUNT (N10) so back-to-back calls don't collide on Excel's calc chain.
+    val = evaluate_scalar(formula, address="L10", timeout_s=15.0, session=get_session())
     return _to_iso(val)
 
 
 def handle_days_count(params: DaysCountInput) -> int:
     options = _build_options(params)
     formula = build_tdayscount_formula(params.begin_date, params.end_date, options)
-    val = evaluate_scalar(formula, address="A1", timeout_s=15.0, session=get_session())
+    val = evaluate_scalar(formula, address="N10", timeout_s=15.0, session=get_session())
     if val is None:
         return 0
     try:

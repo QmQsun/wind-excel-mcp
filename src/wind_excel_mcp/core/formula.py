@@ -222,13 +222,20 @@ def evaluate_scalar(
     address: str = "A1",
     timeout_s: float = 30.0,
     session: Optional[ExcelSession] = None,
+    clear_before: bool = True,
 ) -> Any:
     """Write `formula` to scratch, calc, read single value.
 
     Used by =WSS(single-code, single-field), =TDAYSCOUNT, =TDAYSOFFSET.
+
+    `clear_before` defaults to True — without it, a previous spill at the
+    scratch anchor leaves stale dynamic-array state and the new scalar call
+    can hit 'RPC server unavailable' instead of completing.
     """
     sess = session or get_session()
     sht = sess.scratch
+    if clear_before:
+        sess.clear_scratch()
     with sess.manual_calc():
         cell = write_cell(sht, address, formula)
         sess.calculate_full()
@@ -369,8 +376,17 @@ def build_tdays_formula(begin: str, end: str = "", options: str = "") -> str:
 
 
 def build_tdaysoffset_formula(offset: int, begin: str = "", options: str = "") -> str:
-    """`=TDAYSOFFSET(offset, begin, options)`."""
-    return f'=TDAYSOFFSET({offset},{_q(begin)},{_q(options)})'
+    """`=TDaysOffset(refDate, "Offset=N;…")`.
+
+    Wind's Excel UDF signature differs from WindPy: the offset arrives as
+    `Offset=N` inside the options string, NOT as a positional arg. We
+    splice `Offset=…` into the existing options (caller's options take
+    precedence if they already specify it).
+    """
+    opts = options or ""
+    if "offset=" not in opts.lower():
+        opts = f"Offset={offset}" + (";" + opts if opts else "")
+    return f'=TDaysOffset({_q(begin)},{_q(opts)})'
 
 
 def build_tdayscount_formula(begin: str, end: str = "", options: str = "") -> str:
