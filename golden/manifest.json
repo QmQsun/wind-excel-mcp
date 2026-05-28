@@ -1,0 +1,409 @@
+{
+  "updated_at": "2026-05-28T13:07:46+00:00",
+  "queries": [
+    {
+      "query_id": "wsd_a_cs_back",
+      "backend": "windpy",
+      "account": "A",
+      "captured_at": "2026-05-28T13:07:46+00:00",
+      "handler": "handle_historical",
+      "input_class": "HistoricalInput",
+      "args": {
+        "codes": "600030.SH",
+        "fields": "close,volume,pct_chg",
+        "begin_date": "2026-04-01",
+        "end_date": "2026-05-23",
+        "options": "PriceAdj=B"
+      },
+      "notes": "A-share CITIC Sec, backward-adjusted",
+      "status": "ok",
+      "shape": [
+        34,
+        4
+      ],
+      "columns": [
+        "date",
+        "close",
+        "volume",
+        "pct_chg"
+      ],
+      "error": null
+    },
+    {
+      "query_id": "wsd_a_cs_fwd",
+      "backend": "windpy",
+      "account": "A",
+      "captured_at": "2026-05-28T13:07:46+00:00",
+      "handler": "handle_historical",
+      "input_class": "HistoricalInput",
+      "args": {
+        "codes": "600030.SH",
+        "fields": "close,volume",
+        "begin_date": "2026-04-01",
+        "end_date": "2026-05-23",
+        "options": "PriceAdj=F"
+      },
+      "notes": "A-share CITIC Sec, forward-adjusted",
+      "status": "ok",
+      "shape": [
+        34,
+        3
+      ],
+      "columns": [
+        "date",
+        "close",
+        "volume"
+      ],
+      "error": null
+    },
+    {
+      "query_id": "wsd_a_cs_raw",
+      "backend": "windpy",
+      "account": "A",
+      "captured_at": "2026-05-28T13:07:46+00:00",
+      "handler": "handle_historical",
+      "input_class": "HistoricalInput",
+      "args": {
+        "codes": "600030.SH",
+        "fields": "close,volume",
+        "begin_date": "2026-04-01",
+        "end_date": "2026-05-23",
+        "options": ""
+      },
+      "notes": "A-share CITIC Sec, no adjustment",
+      "status": "ok",
+      "shape": [
+        34,
+        3
+      ],
+      "columns": [
+        "date",
+        "close",
+        "volume"
+      ],
+      "error": null
+    },
+    {
+      "query_id": "wsd_hk_tencent_back",
+      "backend": "windpy",
+      "account": "A",
+      "captured_at": "2026-05-28T13:07:46+00:00",
+      "handler": "handle_historical",
+      "input_class": "HistoricalInput",
+      "args": {
+        "codes": "0700.HK",
+        "fields": "close,volume,pct_chg",
+        "begin_date": "2026-04-01",
+        "end_date": "2026-05-23",
+        "options": "PriceAdj=B"
+      },
+      "notes": "HK Tencent (4-digit format), backward-adjusted",
+      "status": "ok",
+      "shape": [
+        34,
+        4
+      ],
+      "columns": [
+        "date",
+        "close",
+        "volume",
+        "pct_chg"
+      ],
+      "error": null
+    },
+    {
+      "query_id": "wsd_us_aapl_back",
+      "backend": "windpy",
+      "account": "A",
+      "captured_at": "2026-05-28T13:07:46+00:00",
+      "handler": "handle_historical",
+      "input_class": "HistoricalInput",
+      "args": {
+        "codes": "AAPL.O",
+        "fields": "close,volume,pct_chg",
+        "begin_date": "2026-04-01",
+        "end_date": "2026-05-23",
+        "options": "PriceAdj=B"
+      },
+      "notes": "NASDAQ AAPL, backward-adjusted",
+      "status": "ok",
+      "shape": [
+        34,
+        4
+      ],
+      "columns": [
+        "date",
+        "close",
+        "volume",
+        "pct_chg"
+      ],
+      "error": null
+    },
+    {
+      "query_id": "wsd_us_jpm_back",
+      "backend": "windpy",
+      "account": "A",
+      "captured_at": "2026-05-28T13:07:46+00:00",
+      "handler": "handle_historical",
+      "input_class": "HistoricalInput",
+      "args": {
+        "codes": "JPM.N",
+        "fields": "close,volume,pct_chg",
+        "begin_date": "2026-04-01",
+        "end_date": "2026-05-23",
+        "options": "PriceAdj=B"
+      },
+      "notes": "NYSE JPM, backward-adjusted",
+      "status": "ok",
+      "shape": [
+        34,
+        4
+      ],
+      "columns": [
+        "date",
+        "close",
+        "volume",
+        "pct_chg"
+      ],
+      "error": null
+    },
+    {
+      "query_id": "wsd_jp_toyota_back",
+      "backend": "windpy",
+      "account": "A",
+      "captured_at": "2026-05-28T13:07:46+00:00",
+      "handler": "handle_historical",
+      "input_class": "HistoricalInput",
+      "args": {
+        "codes": "7203.T",
+        "fields": "close,volume,pct_chg",
+        "begin_date": "2026-04-01",
+        "end_date": "2026-05-23",
+        "options": "PriceAdj=B"
+      },
+      "notes": "Japan Toyota, backward-adjusted",
+      "status": "ok",
+      "shape": [
+        34,
+        4
+      ],
+      "columns": [
+        "date",
+        "close",
+        "volume",
+        "pct_chg"
+      ],
+      "error": null
+    },
+    {
+      "query_id": "wsd_multi_single_field",
+      "backend": "windpy",
+      "account": "A",
+      "captured_at": "2026-05-28T13:07:46+00:00",
+      "handler": "handle_historical",
+      "input_class": "HistoricalInput",
+      "args": {
+        "codes": "600030.SH,000001.SZ,0700.HK",
+        "fields": "close",
+        "begin_date": "2026-04-01",
+        "end_date": "2026-05-23",
+        "options": "PriceAdj=B"
+      },
+      "notes": "Multi-code single-field (wide return schema)",
+      "status": "ok",
+      "shape": [
+        34,
+        4
+      ],
+      "columns": [
+        "date",
+        "600030.SH",
+        "000001.SZ",
+        "0700.HK"
+      ],
+      "error": null
+    },
+    {
+      "query_id": "wsd_weekly_period",
+      "backend": "windpy",
+      "account": "A",
+      "captured_at": "2026-05-28T13:07:46+00:00",
+      "handler": "handle_historical",
+      "input_class": "HistoricalInput",
+      "args": {
+        "codes": "AAPL.O",
+        "fields": "close,volume",
+        "begin_date": "2026-04-01",
+        "end_date": "2026-05-23",
+        "options": "PriceAdj=B;Period=W"
+      },
+      "notes": "Weekly aggregation",
+      "status": "ok",
+      "shape": [
+        8,
+        3
+      ],
+      "columns": [
+        "date",
+        "close",
+        "volume"
+      ],
+      "error": null
+    },
+    {
+      "query_id": "wsd_fill_previous",
+      "backend": "windpy",
+      "account": "A",
+      "captured_at": "2026-05-28T13:07:46+00:00",
+      "handler": "handle_historical",
+      "input_class": "HistoricalInput",
+      "args": {
+        "codes": "0700.HK",
+        "fields": "close",
+        "begin_date": "2026-04-01",
+        "end_date": "2026-05-23",
+        "options": "PriceAdj=B;Fill=Previous"
+      },
+      "notes": "Fill=Previous gap semantics",
+      "status": "ok",
+      "shape": [
+        34,
+        2
+      ],
+      "columns": [
+        "date",
+        "close"
+      ],
+      "error": null
+    },
+    {
+      "query_id": "wss_multi_market_snap",
+      "backend": "windpy",
+      "account": "A",
+      "captured_at": "2026-05-28T13:07:46+00:00",
+      "handler": "handle_snapshot",
+      "input_class": "SnapshotInput",
+      "args": {
+        "codes": "600030.SH,0700.HK,AAPL.O,JPM.N,7203.T",
+        "fields": "close,pe_ttm,pb_lf,mkt_cap_ard",
+        "options": "tradeDate=20260523"
+      },
+      "notes": "Multi-market valuation snapshot",
+      "status": "ok",
+      "shape": [
+        5,
+        5
+      ],
+      "columns": [
+        "code",
+        "close",
+        "pe_ttm",
+        "pb_lf",
+        "mkt_cap_ard"
+      ],
+      "error": null
+    },
+    {
+      "query_id": "wss_a_share_fundamentals",
+      "backend": "windpy",
+      "account": "A",
+      "captured_at": "2026-05-28T13:07:46+00:00",
+      "handler": "handle_snapshot",
+      "input_class": "SnapshotInput",
+      "args": {
+        "codes": "600030.SH,000001.SZ,600519.SH",
+        "fields": "roe_ttm2,profit_ttm,or_ttm",
+        "options": "tradeDate=20260523;unit=1"
+      },
+      "notes": "A-share fundamentals",
+      "status": "ok",
+      "shape": [
+        3,
+        4
+      ],
+      "columns": [
+        "code",
+        "roe_ttm2",
+        "profit_ttm",
+        "or_ttm"
+      ],
+      "error": null
+    },
+    {
+      "query_id": "wset_csi300_constituents",
+      "backend": "windpy",
+      "account": "A",
+      "captured_at": "2026-05-28T13:07:46+00:00",
+      "handler": "handle_dataset",
+      "input_class": "DatasetInput",
+      "args": {
+        "table_name": "indexconstituent",
+        "options": "date=2026-05-23;windcode=000300.SH"
+      },
+      "notes": "CSI300 constituents",
+      "status": "ok",
+      "shape": [
+        300,
+        5
+      ],
+      "columns": [
+        "date",
+        "wind_code",
+        "sec_name",
+        "i_weight",
+        "industry"
+      ],
+      "error": null
+    },
+    {
+      "query_id": "wset_hsi_constituents",
+      "backend": "windpy",
+      "account": "A",
+      "captured_at": "2026-05-28T13:07:46+00:00",
+      "handler": "handle_dataset",
+      "input_class": "DatasetInput",
+      "args": {
+        "table_name": "indexconstituent",
+        "options": "date=2026-05-23;windcode=HSI.HI"
+      },
+      "notes": "HSI constituents",
+      "status": "ok",
+      "shape": [
+        90,
+        5
+      ],
+      "columns": [
+        "date",
+        "wind_code",
+        "sec_name",
+        "i_weight",
+        "industry"
+      ],
+      "error": null
+    },
+    {
+      "query_id": "edb_cn_gdp_cum",
+      "backend": "windpy",
+      "account": "A",
+      "captured_at": "2026-05-28T13:07:46+00:00",
+      "handler": "handle_macro",
+      "input_class": "MacroInput",
+      "args": {
+        "codes": "M001620326",
+        "begin_date": "2020-01-01",
+        "end_date": "2026-05-23"
+      },
+      "notes": "China GDP cumulative current price",
+      "status": "ok",
+      "shape": [
+        1545,
+        2
+      ],
+      "columns": [
+        "date",
+        "M001620326"
+      ],
+      "error": null
+    }
+  ]
+}

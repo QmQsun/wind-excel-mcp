@@ -1,0 +1,3 @@
+@echo off
+echo Starting Wind Excel MCP Server...
+python -m wind_excel_mcp.server %*

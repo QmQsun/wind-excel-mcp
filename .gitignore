@@ -1,0 +1,36 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.venv/
+build/
+dist/
+.DS_Store
+*.log
+~$*.xlsx
+~$*.xlsm
+
+# Wind official manual (fetched via scripts/fetch_wind_manual.py) — Wind 版权
+# 仅供本地参考；派生的结构化数据 (data/wset_tables.json 等) 仍入 git。
+reference/zh/
+reference/en/
+
+# Decompiled xla source — kept locally for our own reverse-engineering record.
+# Do NOT push the large NewFunc2/3 / VBA_P-code dumps to a public github.
+# INDEX.md (our analysis) IS tracked.
+reference/xla/NewFunc*.bas
+reference/xla/VBA_P-code.txt.bas
+reference/xla/CWchartExec.cls
+reference/xla/Sheet*.cls
+reference/xla/ThisWorkbook.cls
+!reference/xla/INDEX.md
+
+# Local-only probe / scratch scripts (not part of the package)
+_probe_*.py
+_dump_*.py
+_paste.bin
+_*.xla
+WindFunc_unlocked.xla
+

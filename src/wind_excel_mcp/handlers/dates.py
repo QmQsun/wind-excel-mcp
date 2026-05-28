@@ -1,0 +1,87 @@
+"""tdays / tdaysoffset / tdayscount handlers — Excel formula path.
+
+Wind Excel calendar functions:
+  =TDAYS(begin, end, options)          → spill of trading dates
+  =TDAYSOFFSET(offset, begin, options) → single date (offset trading days)
+  =TDAYSCOUNT(begin, end, options)     → single int (count of trading days)
+
+`options` examples:
+  "Days=Trading"               (default)
+  "Days=Weekdays"
+  "Days=Alldays"
+  "TradingCalendar=NYSE"       (override SSE default)
+  "Period=W"                   (weekly endpoints)
+"""
+from __future__ import annotations
+
+from datetime import date, datetime
+from typing import Any
+
+from ..core.excel_app import get_session
+from ..core.formula import (
+    build_tdays_formula,
+    build_tdayscount_formula,
+    build_tdaysoffset_formula,
+    evaluate_scalar,
+    evaluate_spill,
+)
+from ..models.inputs import DateOffsetInput, DaysCountInput, TradingDaysInput
+
+
+def _to_iso(v: Any) -> str:
+    if isinstance(v, datetime):
+        return v.strftime("%Y-%m-%d")
+    if isinstance(v, date):
+        return v.strftime("%Y-%m-%d")
+    return str(v).strip() if v is not None else ""
+
+
+def _build_options(params: TradingDaysInput | DateOffsetInput | DaysCountInput) -> str:
+    """Compose the Wind options string from Pydantic enums."""
+    parts = []
+    if params.day_type.value != "Trading":
+        parts.append(f"Days={params.day_type.value}")
+    cal = getattr(params, "calendar", None)
+    if cal is not None and cal.value != "SSE":
+        parts.append(f"TradingCalendar={cal.value}")
+    period = getattr(params, "period", None)
+    if period is not None and period.value != "D":
+        parts.append(f"Period={period.value}")
+    return ";".join(parts)
+
+
+def handle_trading_days(params: TradingDaysInput) -> list[str]:
+    options = _build_options(params)
+    formula = build_tdays_formula(params.begin_date, params.end_date, options)
+
+    block = evaluate_spill(
+        formula,
+        address="A1",
+        expected_rows=20_000,  # 100 yrs * 250 td/yr
+        expected_cols=2,
+        timeout_s=30.0,
+        session=get_session(),
+    )
+    if not block:
+        return []
+    # Wind TDAYS spills a single column of dates
+    return [_to_iso(r[0]) for r in block if r and r[0] is not None]
+
+
+def handle_date_offset(params: DateOffsetInput) -> str:
+    options = _build_options(params)
+    formula = build_tdaysoffset_formula(params.offset, params.begin_date, options)
+    val = evaluate_scalar(formula, address="A1", timeout_s=15.0, session=get_session())
+    return _to_iso(val)
+
+
+def handle_days_count(params: DaysCountInput) -> int:
+    options = _build_options(params)
+    formula = build_tdayscount_formula(params.begin_date, params.end_date, options)
+    val = evaluate_scalar(formula, address="A1", timeout_s=15.0, session=get_session())
+    if val is None:
+        return 0
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return 0

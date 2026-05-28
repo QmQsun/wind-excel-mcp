@@ -1,0 +1,62 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wind-excel-mcp"
+version = "0.1.0"
+description = "MCP server for Wind Financial Terminal via Excel add-in (sibling to wind-mcp; works on accounts with Wind Excel license but no WindPy/Python-API license)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [
+    {name = "Frank Sun", email = "qmqsun@gmail.com"},
+]
+keywords = ["mcp", "wind", "excel", "xlwings", "financial", "terminal", "ai", "llm", "claude"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Financial and Insurance Industry",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Office/Business :: Financial",
+]
+dependencies = [
+    "mcp[cli]>=1.6.0,<2.0.0",
+    "pydantic>=2.0.0",
+    "xlwings>=0.30",
+    "pywin32>=305",
+]
+
+[project.urls]
+Homepage = "https://github.com/QmQsun/wind-excel-mcp"
+Repository = "https://github.com/QmQsun/wind-excel-mcp"
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0",
+    "pytest-cov",
+    "pandas>=2.0",
+    "pyarrow>=10.0",
+    "black",
+    "ruff",
+]
+
+[project.scripts]
+wind-excel-mcp = "wind_excel_mcp.server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+wind_excel_mcp = ["core/data/*.json"]
+
+[tool.black]
+line-length = 100
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"

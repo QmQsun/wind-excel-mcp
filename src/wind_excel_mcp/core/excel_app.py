@@ -1,0 +1,402 @@
+"""Hidden Excel app lifecycle + scratch workbook management.
+
+Singleton. The Wind add-in is loaded INSIDE Excel.exe; we drive it via xlwings.
+
+Lifecycle:
+  1. Attach to a running Excel if one exists (prefer user's instance — never
+     close their workbooks). Otherwise spawn `xw.App(visible=False, add_book=False)`.
+  2. Ensure WDF.Addin is loaded. Three-layer fallback:
+       a. Re-Connect the COM add-in (if it's registered but Connect=False).
+       b. Toggle Application.AddIns("WindFunc").Installed off/on.
+       c. Add WindFunc.xla by file path via AddIns2.Add and Install.
+       d. If still broken → raise WindAddInNotLoaded (manual recovery).
+  3. Create a hidden scratch workbook + scratch sheet.
+  4. On shutdown: close the scratch book without prompts; if WE spawned Excel,
+     also quit it; if we attached to user's, leave their Excel alone.
+
+Crash recovery: if `len(xw.apps) == 0` mid-call (Excel died, e.g. on a heavy
+WSET or a Wind backend hiccup), the next operation attempts a single re-spawn
++ addin reload + smoke test. Two consecutive failures → raise ExcelNotRunning.
+"""
+from __future__ import annotations
+
+import logging
+import os
+import threading
+import time
+from contextlib import contextmanager
+from typing import Optional
+
+import xlwings as xw
+
+from .exceptions import (
+    ExcelNotRunning,
+    WindAddInNotLoaded,
+)
+
+logger = logging.getLogger(__name__)
+
+
+# Default WindFunc.xla path on this user's machine; can be overridden by env.
+DEFAULT_XLA_PATH = os.environ.get(
+    "WIND_EXCEL_MCP_XLA_PATH",
+    r"C:\Wind\Wind.NET.Client\WindNET\DataBrowse\XLA\WindFunc.xla",
+)
+
+# Excel manual / automatic calc constants
+XL_CALC_MANUAL = -4135
+XL_CALC_AUTOMATIC = -4105
+
+# Sheet name used for scratch formula evaluation
+SCRATCH_SHEET_NAME = "_wind_excel_mcp_scratch"
+
+
+class ExcelSession:
+    """Singleton-style wrapper around an Excel.exe instance with Wind addin."""
+
+    _instance: Optional["ExcelSession"] = None
+    _lock = threading.Lock()
+
+    def __init__(self):
+        self.app: Optional[xw.App] = None
+        self._we_spawned: bool = False  # if True, we own this Excel.exe
+        self._workbook: Optional[xw.Book] = None
+        self._scratch_sht: Optional[xw.Sheet] = None
+        self._mu = threading.RLock()  # serialize formula writes
+
+    # ──────────────────────────────────────────────────────────────────────
+    # Public API
+    # ──────────────────────────────────────────────────────────────────────
+
+    @classmethod
+    def get(cls) -> "ExcelSession":
+        """Return the singleton, initializing on first use."""
+        with cls._lock:
+            if cls._instance is None:
+                cls._instance = cls()
+                cls._instance._connect()
+            else:
+                # Re-validate; revive on crash
+                cls._instance._ensure_alive()
+            return cls._instance
+
+    @property
+    def scratch(self) -> xw.Sheet:
+        """The scratch sheet for formula evaluation."""
+        self._ensure_alive()
+        assert self._scratch_sht is not None
+        return self._scratch_sht
+
+    def clear_scratch(self) -> None:
+        """Wipe the scratch sheet contents (used between calls if needed)."""
+        with self._mu:
+            self._scratch_sht.clear()  # type: ignore[union-attr]
+
+    @contextmanager
+    def manual_calc(self):
+        """Force manual calc mode for the duration. Critical for batched writes.
+
+        Auto-calc mode causes `RPC server is unavailable` when we touch Excel
+        mid-calculation (observed during Phase 0b probes).
+        """
+        with self._mu:
+            assert self.app is not None
+            prev = self.app.api.Calculation
+            self.app.api.Calculation = XL_CALC_MANUAL
+            try:
+                yield self
+            finally:
+                # Always restore even on exception, but trap COM errors during
+                # restore (Excel may already be dead)
+                try:
+                    self.app.api.Calculation = prev
+                except Exception:
+                    pass
+
+    def calculate_full(self) -> None:
+        with self._mu:
+            assert self.app is not None
+            self.app.api.CalculateFull()
+
+    def shutdown(self) -> None:
+        """Close scratch book; quit Excel only if we spawned it."""
+        try:
+            if self._workbook is not None:
+                self._workbook.close()
+        except Exception as e:
+            logger.debug("Workbook close failed (continuing): %s", e)
+        try:
+            if self._we_spawned and self.app is not None:
+                self.app.quit()
+        except Exception as e:
+            logger.debug("App quit failed (continuing): %s", e)
+        self.app = None
+        self._workbook = None
+        self._scratch_sht = None
+        ExcelSession._instance = None  # allow re-init
+
+    # ──────────────────────────────────────────────────────────────────────
+    # Lifecycle internals
+    # ──────────────────────────────────────────────────────────────────────
+
+    def _connect(self) -> None:
+        """First-time connect: attach or spawn, ensure Wind, create scratch."""
+        self._attach_or_spawn()
+        self._ensure_wind_loaded()
+        self._ensure_scratch_book()
+        if not self._smoke_test():
+            # First smoke failed — try ONE reload and retest
+            logger.warning("Smoke test failed on first connect; reloading addin")
+            self._reload_wind_layers()
+            if not self._smoke_test():
+                raise WindAddInNotLoaded(
+                    "Wind addin loaded but not responding to =WSD smoke test. "
+                    "Likely the Wind desktop client is logged out or its data "
+                    "session expired. Please confirm Wind client is logged in, "
+                    "then retry."
+                )
+        logger.info("Excel session ready (pid=%s, scratch=%s)",
+                    getattr(self.app, "pid", "?"), SCRATCH_SHEET_NAME)
+
+    def _ensure_alive(self) -> None:
+        """Cheap health check; auto-revive on crash."""
+        try:
+            if self.app is None:
+                raise ExcelNotRunning("no app handle")
+            _ = self.app.api.Calculation  # poke COM
+            if self._scratch_sht is None:
+                self._ensure_scratch_book()
+        except Exception as e:
+            logger.warning("Excel session dead (%s); attempting revival", e)
+            self.app = None
+            self._workbook = None
+            self._scratch_sht = None
+            self._connect()  # re-init from scratch
+
+    def _attach_or_spawn(self) -> None:
+        """Attach to an existing Excel if any, else spawn a hidden one."""
+        existing = list(xw.apps)
+        if existing:
+            self.app = xw.apps.active
+            self._we_spawned = False
+            logger.info("Attached to existing Excel (pid=%s)", self.app.pid)
+        else:
+            self.app = xw.App(visible=False, add_book=False)
+            self._we_spawned = True
+            logger.info("Spawned hidden Excel (pid=%s)", self.app.pid)
+
+    def _ensure_wind_loaded(self) -> None:
+        """Verify WDF.Addin is connected; reload if not."""
+        if self._wind_ready():
+            return
+        logger.warning("Wind addin not ready; running reload sequence")
+        self._reload_wind_layers()
+        if not self._wind_ready():
+            raise WindAddInNotLoaded(
+                "Wind addin could not be loaded after fallback sequence. "
+                "Check that 'WDF.Addin' (COM) and 'WindFunc' (xla) are "
+                "registered in Excel's Add-Ins dialog. xla path: "
+                f"{DEFAULT_XLA_PATH}"
+            )
+
+    def _wind_ready(self) -> bool:
+        """True if the data path (xla) is loaded.
+
+        The XLA (WindFunc.xla) provides the WSD/WSS/WSET/EDB/TDAYS/... UDFs.
+        The COM add-in (WDF.Addin) is required only for RTD (realtime). On
+        machines where WDF.Addin is installed per-machine, COM Connect is
+        admin-only and we can't toggle it from a non-elevated Python — but
+        the xla path still works.
+
+        We return True if the xla is installed (sufficient for formula-driven
+        handlers). RTD handlers should additionally call `com_connected()`.
+        """
+        return self.xla_installed()
+
+    def xla_installed(self) -> bool:
+        """True iff WindFunc.xla is registered AND Installed=True."""
+        assert self.app is not None
+        for a in self.app.api.AddIns:
+            try:
+                name = str(a.Name or "").lower()
+                if "windfunc" in name:
+                    return bool(a.Installed)
+            except Exception:
+                continue
+        return False
+
+    def com_connected(self) -> bool:
+        """True iff WDF.Addin COM add-in is Connect=True."""
+        assert self.app is not None
+        for c in self.app.api.COMAddIns:
+            try:
+                pid = str(c.ProgID or "").lower()
+                if "wdf" in pid:
+                    return bool(c.Connect)
+            except Exception:
+                continue
+        return False
+
+    def _reload_wind_layers(self) -> None:
+        """Multi-layer fallback to bring the Wind data path back online.
+
+        The xla path is the critical one (provides WSD/WSS/WSET/EDB UDFs).
+        The COM addin is needed only for RTD. We attempt to revive both but
+        fail-soft on COM-side issues (admin-only is normal on per-machine
+        installs).
+        """
+        assert self.app is not None
+
+        # Layer 1: re-Connect the COM add-in (RTD). Admin-only is OK to skip.
+        for c in self.app.api.COMAddIns:
+            try:
+                pid = str(c.ProgID or "").lower()
+                if "wdf" in pid:
+                    if not c.Connect:
+                        try:
+                            c.Connect = True
+                            logger.info("Connected COMAddIn %s", c.ProgID)
+                        except Exception as e:
+                            msg = str(e).lower()
+                            if "administrator" in msg or "admin" in msg:
+                                logger.info(
+                                    "COMAddIn %s is per-machine and admin-only; "
+                                    "leaving as-is (RTD may be unavailable in this session)",
+                                    c.ProgID,
+                                )
+                            else:
+                                logger.warning("COMAddIn Connect=True failed: %s", e)
+                    break
+            except Exception:
+                continue
+        time.sleep(0.3)
+
+        # Layer 2: toggle WindFunc.xla Installed
+        toggled = False
+        for a in self.app.api.AddIns:
+            try:
+                name = str(a.Name or "").lower()
+                if "windfunc" in name:
+                    if not a.Installed:
+                        try:
+                            a.Installed = True
+                            logger.info("Set %s.Installed=True", a.Name)
+                            toggled = True
+                        except Exception as e:
+                            logger.warning("AddIns(%s).Installed=True failed: %s", a.Name, e)
+                    else:
+                        # Try a refresh-toggle to coerce a re-register
+                        try:
+                            a.Installed = False
+                            time.sleep(0.3)
+                            a.Installed = True
+                            toggled = True
+                        except Exception:
+                            pass
+                    break
+            except Exception:
+                continue
+        if toggled:
+            time.sleep(0.5)
+
+        # Layer 3: file-path Add (if XLA was never registered or layer 2 failed)
+        if not self.xla_installed() and os.path.exists(DEFAULT_XLA_PATH):
+            try:
+                new_addin = self.app.api.AddIns2.Add(DEFAULT_XLA_PATH, True)
+                new_addin.Installed = True
+                logger.info("Added WindFunc.xla from path %s", DEFAULT_XLA_PATH)
+                time.sleep(0.5)
+            except Exception as e:
+                logger.warning("AddIns2.Add(%s) failed: %s", DEFAULT_XLA_PATH, e)
+
+    def _smoke_test(self) -> bool:
+        """Quick =WSD call to verify backend data path is alive.
+
+        Wind WSD spills 2 cells (date | value) for a single-code single-field
+        single-day call. We check both — the date cell should be a string
+        starting with the year, and the value cell should be numeric.
+
+        Returns True on a valid spill; False on #NAME?/#VALUE!/error.
+        """
+        try:
+            sht = self._scratch_sht
+            if sht is None:
+                self._ensure_scratch_book()
+                sht = self._scratch_sht
+            assert sht is not None
+
+            # Use a clear region (Z99:AA99) far from anything else
+            date_cell = sht.range("Z99")
+            value_cell = sht.range("AA99")
+            date_cell.clear()
+            value_cell.clear()
+            date_cell.formula = '=WSD("600030.SH","close","2026-05-19","2026-05-19","")'
+            self.app.api.CalculateFull()  # type: ignore[union-attr]
+            time.sleep(1.0)
+
+            date_txt = date_cell.api.Text
+            value_txt = value_cell.api.Text
+            value_val = value_cell.value
+            date_cell.clear()
+            value_cell.clear()
+
+            err_set = ("#NAME?", "#VALUE!", "#N/A", "#REF!", "#NULL!", "#DIV/0!")
+            if date_txt in err_set or value_txt in err_set:
+                logger.warning("Smoke test got error: date=%r value=%r", date_txt, value_txt)
+                return False
+            # Value cell should be numeric; date cell should be non-empty
+            if not date_txt or value_val is None:
+                logger.warning("Smoke test empty: date=%r value=%r", date_txt, value_val)
+                return False
+            try:
+                float(value_val)
+                return True
+            except (TypeError, ValueError):
+                logger.warning("Smoke test non-numeric value: %r", value_val)
+                return False
+        except Exception as e:
+            logger.warning("Smoke test exception: %s", e)
+            return False
+
+    def _ensure_scratch_book(self) -> None:
+        """Make sure we have a workbook with a dedicated scratch sheet."""
+        assert self.app is not None
+
+        # Prefer the existing visible workbook (user might be using it).
+        # But always have OUR OWN sheet inside it for formula evaluation.
+        books = list(self.app.books)
+        if books:
+            self._workbook = books[0]
+        else:
+            self._workbook = self.app.books.add()
+
+        # Ensure scratch sheet exists
+        names = [s.name for s in self._workbook.sheets]
+        if SCRATCH_SHEET_NAME in names:
+            self._scratch_sht = self._workbook.sheets[SCRATCH_SHEET_NAME]
+        else:
+            self._scratch_sht = self._workbook.sheets.add(
+                SCRATCH_SHEET_NAME, after=self._workbook.sheets[-1]
+            )
+            # Hide it so the user's UI stays clean (if visible Excel)
+            try:
+                self._scratch_sht.api.Visible = 0  # xlSheetHidden
+            except Exception:
+                pass
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Module-level convenience
+# ──────────────────────────────────────────────────────────────────────────────
+
+
+def get_session() -> ExcelSession:
+    """Get the singleton ExcelSession (creating + connecting on first call)."""
+    return ExcelSession.get()
+
+
+def shutdown_session() -> None:
+    """Best-effort shutdown of the singleton."""
+    inst = ExcelSession._instance
+    if inst is not None:
+        inst.shutdown()

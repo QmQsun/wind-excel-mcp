@@ -1,0 +1,369 @@
+"""Wind formula write + poll + read primitives.
+
+Three top-level helpers cover the call patterns Wind UDFs need:
+
+  evaluate_scalar(formula)              → single cell value (WSS single-pair, TDAYSCOUNT, TDAYSOFFSET, etc.)
+  evaluate_spill(formula, …)            → 2-D region as nested list (WSD/WSS/WSET/TDAYS)
+  evaluate_edb_spill(comment_blob, …)   → 2-D region driven by =EDB() side-effect spill
+
+The lower-level building blocks (`write_cell`, `poll_until_ready`, `read_spill_region`)
+are exposed too for handlers that need fine control.
+"""
+from __future__ import annotations
+
+import logging
+import re
+import time
+from typing import Any, Optional
+
+import xlwings as xw
+
+from .excel_app import ExcelSession, get_session
+from .exceptions import FormulaError, FormulaTimeout
+
+logger = logging.getLogger(__name__)
+
+
+# Excel error-cell texts (.api.Text returns these strings; .value returns None)
+_EXCEL_ERROR_TEXTS = {"#NAME?", "#VALUE!", "#N/A", "#REF!", "#NULL!", "#DIV/0!", "#NUM!"}
+
+# Wind-specific error texts (NOT actual Excel errors — Wind UDFs write these
+# as literal cell values).
+_WIND_ERROR_TEXTS = {"#NA"}
+
+# Strings Wind / the network layer briefly show while data is in-flight.
+# Observed: empty cell, "Fetching...", "数据提取中..." (zh), "请稍候..."
+_PLACEHOLDER_PATTERNS = (
+    re.compile(r"^Fetching", re.IGNORECASE),
+    re.compile(r"^Loading", re.IGNORECASE),
+    re.compile(r"数据提取中"),
+    re.compile(r"请稍候"),
+    re.compile(r"^\s*$"),  # truly empty
+)
+
+# Substrings that indicate Wind reported a logical error (not a transient state)
+_WIND_ERROR_SUBSTRS = ("参数错误", "无权限", "权限不足", "无数据", "no authority", "no permission")
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Internal helpers
+# ──────────────────────────────────────────────────────────────────────────────
+
+
+def _classify_cell_text(text: str) -> str:
+    """Classify a cell's .api.Text into 'ready' / 'pending' / 'error'."""
+    if text is None:
+        return "pending"
+    if text in _EXCEL_ERROR_TEXTS:
+        return "error"
+    if text in _WIND_ERROR_TEXTS:
+        return "error"
+    for pat in _PLACEHOLDER_PATTERNS:
+        if pat.search(text):
+            return "pending"
+    lower = text.lower()
+    for sub in _WIND_ERROR_SUBSTRS:
+        if sub in text or sub in lower:
+            return "error"
+    return "ready"
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Building blocks (handlers can call these directly for fine control)
+# ──────────────────────────────────────────────────────────────────────────────
+
+
+def write_cell(
+    sht: xw.Sheet,
+    address: str,
+    formula: str,
+    *,
+    comment: Optional[str] = None,
+) -> xw.Range:
+    """Write a formula to a cell, optionally attaching a comment.
+
+    Comment is set via the COM AddComment API (deletes any prior comment first).
+    Used by the EDB path where parameters travel through the comment.
+    """
+    cell = sht.range(address)
+    cell.clear()
+    cell.formula = formula
+    if comment is not None:
+        # Wind reads comment text directly from the COM Comment object.
+        # We must clear any existing comment before AddComment.
+        try:
+            existing = cell.api.Comment
+            if existing is not None:
+                cell.api.ClearComments()
+        except Exception:
+            pass
+        cell.api.AddComment(comment)
+    return cell
+
+
+def poll_until_ready(
+    cell: xw.Range,
+    *,
+    timeout_s: float = 30.0,
+    poll_interval: float = 0.2,
+    initial_wait: float = 0.0,
+) -> str:
+    """Block until cell becomes 'ready' or 'error', or timeout.
+
+    Returns the final cell .api.Text. Raises FormulaError on Excel-error
+    text; raises FormulaTimeout if it never leaves the pending state.
+
+    `initial_wait` lets EDB callers sleep for the known network latency
+    before starting to poll (saves COM round-trips).
+    """
+    if initial_wait > 0:
+        time.sleep(initial_wait)
+    deadline = time.monotonic() + timeout_s
+    last_text = ""
+    interval = poll_interval
+    while time.monotonic() < deadline:
+        try:
+            text = cell.api.Text
+        except Exception as e:
+            logger.debug("Cell read transient failure: %s", e)
+            time.sleep(interval)
+            continue
+        kind = _classify_cell_text(text)
+        last_text = text
+        if kind == "ready":
+            return text
+        if kind == "error":
+            raise FormulaError(cell.formula, text)
+        time.sleep(interval)
+        interval = min(interval * 1.5, 1.0)  # backoff
+    raise FormulaTimeout(
+        f"Cell {cell.address} stuck at {last_text!r} after {timeout_s}s "
+        f"(formula: {cell.formula})"
+    )
+
+
+def read_spill_region(
+    sht: xw.Sheet,
+    anchor: xw.Range,
+    *,
+    max_rows: int,
+    max_cols: int,
+    stop_on_empty_row: bool = True,
+) -> list[list[Any]]:
+    """Read a 2-D region starting at `anchor`, returning nested lists.
+
+    Trims trailing empty rows. Wind spill arrays don't carry a defined size
+    on the formula cell, so we scan a generous box and chop on first
+    fully-empty row.
+    """
+    r0, c0 = anchor.row, anchor.column
+    block = sht.range((r0, c0), (r0 + max_rows - 1, c0 + max_cols - 1)).value
+
+    if block is None:
+        return []
+    if not isinstance(block, list):
+        return [[block]]
+    if block and not isinstance(block[0], list):
+        # 1-D return (single column over rows or single row over cols)
+        block = [[v] for v in block]
+
+    if stop_on_empty_row:
+        out: list[list[Any]] = []
+        for row in block:
+            if all(v is None or v == "" for v in row):
+                break
+            out.append(list(row))
+        return out
+    return [list(r) for r in block]
+
+
+def read_cell(cell: xw.Range) -> Any:
+    return cell.value
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Top-level evaluation pipelines
+# ──────────────────────────────────────────────────────────────────────────────
+
+
+def evaluate_scalar(
+    formula: str,
+    *,
+    address: str = "A1",
+    timeout_s: float = 30.0,
+    session: Optional[ExcelSession] = None,
+) -> Any:
+    """Write `formula` to scratch, calc, read single value.
+
+    Used by =WSS(single-code, single-field), =TDAYSCOUNT, =TDAYSOFFSET.
+    """
+    sess = session or get_session()
+    sht = sess.scratch
+    with sess.manual_calc():
+        cell = write_cell(sht, address, formula)
+        sess.calculate_full()
+    poll_until_ready(cell, timeout_s=timeout_s)
+    return read_cell(cell)
+
+
+def evaluate_spill(
+    formula: str,
+    *,
+    address: str = "A1",
+    expected_rows: int = 1000,
+    expected_cols: int = 20,
+    timeout_s: float = 60.0,
+    session: Optional[ExcelSession] = None,
+    clear_before: bool = True,
+) -> list[list[Any]]:
+    """Write `formula` to scratch, calc, read the spill region.
+
+    `expected_rows` should be generous — over-allocate to avoid clipping.
+    Empty trailing rows are trimmed.
+    """
+    sess = session or get_session()
+    sht = sess.scratch
+    if clear_before:
+        sess.clear_scratch()
+    with sess.manual_calc():
+        cell = write_cell(sht, address, formula)
+        sess.calculate_full()
+    poll_until_ready(cell, timeout_s=timeout_s)
+    return read_spill_region(
+        sht, cell, max_rows=expected_rows, max_cols=expected_cols
+    )
+
+
+def evaluate_edb_spill(
+    comment_blob: str,
+    *,
+    address: str = "A1",
+    expected_rows: int = 5000,
+    label_rows: int = 5,
+    network_wait_s: float = 1.5,
+    timeout_s: float = 60.0,
+    session: Optional[ExcelSession] = None,
+    clear_before: bool = True,
+) -> tuple[dict[str, str], list[list[Any]]]:
+    """Drive `=edb()` with a comment payload; return (metadata, data_rows).
+
+    Wind's `=EDB()` UDF reads parameters from `cell.Comment.Text` and writes
+    its result as a side effect into adjacent rows:
+
+        (anchor)        : "Wind" placeholder string
+        +1 .. +label_rows : 2-col metadata (key, value) — 指标名称/频率/单位/指标ID/来源
+        +(label_rows+1) onward : (date, value) data rows in descending date order
+
+    Returns:
+        metadata: dict of the 5 label rows ({"指标名称": "...", "频率": "..."})
+        data: list of [date, value] pairs (untransposed; date stays a
+              datetime, value a float)
+    """
+    sess = session or get_session()
+    sht = sess.scratch
+    if clear_before:
+        sess.clear_scratch()
+    with sess.manual_calc():
+        cell = write_cell(sht, address, "=edb()", comment=comment_blob)
+        sess.calculate_full()
+    poll_until_ready(cell, timeout_s=timeout_s, initial_wait=network_wait_s)
+
+    block = read_spill_region(
+        sht, cell, max_rows=expected_rows, max_cols=2
+    )
+
+    # WDF.dll writes errors into col B of the formula cell row, e.g.
+    #   ['Wind', 'error:Parse data error']
+    #   ['Wind', 'error:无此数据权限']
+    # When that happens there's no metadata or data; surface as FormulaError.
+    if block and len(block[0]) > 1 and isinstance(block[0][1], str):
+        err = block[0][1]
+        if err.startswith("error:"):
+            raise FormulaError("=edb()", err)
+
+    if len(block) < 1 + label_rows:
+        return {}, []
+    metadata = {}
+    for row in block[1 : 1 + label_rows]:
+        k = str(row[0]) if row and row[0] is not None else ""
+        v = str(row[1]) if len(row) > 1 and row[1] is not None else ""
+        if k:
+            metadata[k] = v
+    data = block[1 + label_rows :]
+    data = [r for r in data if len(r) >= 2 and r[0] is not None and r[1] is not None]
+    return metadata, data
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Wind formula builders
+# ──────────────────────────────────────────────────────────────────────────────
+
+
+def _q(s: str) -> str:
+    """Quote a value for an Excel formula (escape embedded double quotes)."""
+    return '"' + s.replace('"', '""') + '"'
+
+
+def build_wsd_formula(
+    codes: str | list[str],
+    fields: str | list[str],
+    begin: str,
+    end: str = "",
+    options: str = "",
+) -> str:
+    """`=WSD(codes, fields, begin, end, options)`."""
+    c = ",".join(codes) if isinstance(codes, list) else codes
+    f = ",".join(fields) if isinstance(fields, list) else fields
+    return f'=WSD({_q(c)},{_q(f)},{_q(begin)},{_q(end)},{_q(options)})'
+
+
+def build_wss_formula(
+    codes: str | list[str],
+    fields: str | list[str],
+    options: str = "",
+) -> str:
+    """`=WSS(codes, fields, options)`."""
+    c = ",".join(codes) if isinstance(codes, list) else codes
+    f = ",".join(fields) if isinstance(fields, list) else fields
+    return f'=WSS({_q(c)},{_q(f)},{_q(options)})'
+
+
+def build_wset_formula(table: str, options: str = "") -> str:
+    """`=WSET(table, options)`."""
+    return f'=WSET({_q(table)},{_q(options)})'
+
+
+def build_tdays_formula(begin: str, end: str = "", options: str = "") -> str:
+    """`=TDAYS(begin, end, options)`."""
+    return f'=TDAYS({_q(begin)},{_q(end)},{_q(options)})'
+
+
+def build_tdaysoffset_formula(offset: int, begin: str = "", options: str = "") -> str:
+    """`=TDAYSOFFSET(offset, begin, options)`."""
+    return f'=TDAYSOFFSET({offset},{_q(begin)},{_q(options)})'
+
+
+def build_tdayscount_formula(begin: str, end: str = "", options: str = "") -> str:
+    """`=TDAYSCOUNT(begin, end, options)`."""
+    return f'=TDAYSCOUNT({_q(begin)},{_q(end)},{_q(options)})'
+
+
+def build_rtd_formula(code: str, field: str, server: str = "wdf.rtq") -> str:
+    """`=RTD(server,,code,field)` — Wind realtime."""
+    return f'=RTD({_q(server)},,{_q(code)},{_q(field)})'
+
+
+def build_wsi_formula(
+    code: str, fields: str | list[str], begin: str, end: str = "", options: str = ""
+) -> str:
+    """`=WSI(code, fields, begin, end, options)` — minute bars."""
+    f = ",".join(fields) if isinstance(fields, list) else fields
+    return f'=WSI({_q(code)},{_q(f)},{_q(begin)},{_q(end)},{_q(options)})'
+
+
+def build_wst_formula(
+    code: str, fields: str | list[str], begin: str, end: str = "", options: str = ""
+) -> str:
+    """`=WST(code, fields, begin, end, options)` — tick."""
+    f = ",".join(fields) if isinstance(fields, list) else fields
+    return f'=WST({_q(code)},{_q(f)},{_q(begin)},{_q(end)},{_q(options)})'
