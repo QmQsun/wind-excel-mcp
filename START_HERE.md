@@ -14,6 +14,26 @@ implemented.** The big unlock was reverse-engineering `WindFunc.xla` (password
 bypassed via `oletools`) to find that `=EDB()` is a parameterless marker
 formula that reads its query from `cell.Comment.Text` as a base64 ZIP.
 
+## ⚠ Read this before debugging any handler
+
+**The decompiled xla in `reference/xla/` is ground truth.** When ANY Wind UDF
+behaves unexpectedly, your FIRST move is:
+
+```bash
+grep -n "^Function <NAME>" reference/xla/NewFunc1.bas
+```
+
+Wind's Excel UDF signatures **diverge from WindPy** in non-obvious ways. Real
+examples from tonight's build that took 30+ min each to chase before checking
+xla:
+
+- `TDaysOffset(refDate, ParamArray opts)` — offset is `"Offset=N"` in opts, NOT a positional arg
+- `WPD(productCode, indexList, ParamArray opts)` — dates go inside opts, NOT positional
+- `WSES` / `WSEE` — **don't exist** as Excel UDFs (WindPy-only)
+- WSET IndexConstituent column order differs from WindPy (industry/i_weight swapped)
+
+If you find yourself guessing a signature, stop and grep.
+
 ## Required reading order
 
 1. **`OVERNIGHT_REPORT.md`** — what landed 2026-05-29, what's verified working,

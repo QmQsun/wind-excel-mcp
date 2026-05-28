@@ -88,10 +88,17 @@ def handle_portfolio_series(params: PortfolioSeriesInput) -> list[dict]:
         raise BackendUnsupported(
             "Wind PMS/AMS series disabled by env (WIND_EXCEL_MCP_NO_PORTFOLIO=1)"
         )
-    formula = (
-        f'=WPD({_q(params.portfolio_name)},{_q(params.fields)},'
-        f'{_q(params.begin_date)},{_q(params.end_date)},{_q(params.options)})'
-    )
+    # Wind Excel WPD signature (per xla decompile NewFunc1.bas:1292):
+    #   WPD(productCode, indexList, ParamArray Paramset)
+    # Only 3 positional — dates go INSIDE the options string, NOT as
+    # positional args (this differs from WindPy's w.wpd signature).
+    opts = params.options or ""
+    if params.begin_date and "startdate=" not in opts.lower():
+        opts = f"startDate={params.begin_date}" + (";" + opts if opts else "")
+    if params.end_date and "enddate=" not in opts.lower():
+        opts = (opts + ";" if opts else "") + f"endDate={params.end_date}"
+
+    formula = f'=WPD({_q(params.portfolio_name)},{_q(params.fields)},{_q(opts)})'
     block = evaluate_spill(
         formula,
         address="A1",
