@@ -7776,92 +7776,48 @@
   [PE-Band(港股)!$B$13] =C7&"倍数间隔"
   [PE-Band(港股)!$B$14] =C7&"最小值"
   [PE-Band(港股)!$O$16] =IF(IsStockInd(C5),"","一致预期")
-0 formulas)
+  (PE-Band(港股): 7 formulas)
+  [PE-Band(指数)!$C$8] =TODAY()-365*1
+  [PE-Band(指数)!$C$9] =TODAY()
+  [PE-Band(指数)!$B$11] =C6&"设置"
+  [PE-Band(指数)!$O$11] =IF(C6="PB","最新公告","TTM")
+  [PE-Band(指数)!$B$12] =C6&"倍数间隔"
+  [PE-Band(指数)!$B$13] =C6&"最小值"
+  [PE-Band(指数)!$O$16] =IF(IsStockInd(C5),"","一致预期")
+  (PE-Band(指数): 7 formulas)
 
---- Sheet "基本假设" 102x24 ---
-  (基本假设: 0 formulas)
+========== BondFutures.xlsm ==========
+  [Sheet1!$F$3] =C6
+  [Sheet1!$D$5] =#REF!&":"&#REF!&"                "&B6&":"&C6&"           衍生指标:IRR"
+  [Sheet1!$C$8] =s_info_lddate(E6)
+  [Sheet1!$C$9] =b_anal_ptmyear(C7,C10)
+  [Sheet1!$C$10] =TODAY()
+  [Sheet1!$C$11] =b_anal_duration(C7,C10-1)
+  [Sheet1!$C$12] =b_tbf_cvf2(C7,F6)
+  [Sheet1!$C$13] =b_tbf_interest(C7,C10,F6)
+  [Sheet1!$C$14] =b_tbf_payment(C7,C10,F6)
+  [Sheet1!$C$16] =RTD("wdf.rtq", ,C7, "Update_Time","RT_Price")
+  [Sheet1!$C$18] =b_calc_price($C$7,$C$10,C17,1,"",,,,"")
+  [Sheet1!$C$19] =b_calc_dirty($C$7,$C$10,C18,"",,,,"")
+  [Sheet1!$C$20] =RTD("wdf.rtq", ,E6, "Rt_Price","RT_Price")
+  [Sheet1!$C$21] =C20*$C$12+$C$13
+  [Sheet1!$C$22] =b_calc_yield($C$7,$C$8,C21,2,"",,,,"")
+  [Sheet1!$C$23] =C18-C20*$C$12
+  [Sheet1!$C$24] =C21-C19+$C$14
+  [Sheet1!$C$25] =(C21-C19+$C$14)/(C19-$C$14)*365/($C$8-$C$10)*100
+  (Sheet1: 18 formulas)
 
---- Sheet "收入" 141x15 ---
-  (收入: 0 formulas)
-
---- Sheet "投资" 159x49 ---
-  (投资: 0 formulas)
-
---- Sheet "筹资" 115x19 ---
-  (筹资: 0 formulas)
-
---- Sheet "预测IS" 103x19 ---
-  (预测IS: 0 formulas)
-
---- Sheet "预测BS" 449x34 ---
-  (预测BS: 0 formulas)
-
---- Sheet "预测CS" 90x26 ---
-  (预测CS: 0 formulas)
-
---- Sheet "财务分析" 136x25 ---
-  (财务分析: 0 formulas)
-
---- Sheet "预测合理性检验" 69x17 ---
-  (预测合理性检验: 0 formulas)
-
---- Sheet "绝对估值" 98x22 ---
-  (绝对估值: 0 formulas)
-
---- Sheet "敏感分析" 119x14 ---
-  (敏感分析: 0 formulas)
-
---- Sheet "估值(可比公司)" 998x46 ---
-  (估值(可比公司): 0 formulas)
-
---- Sheet "相对估值" 75x19 ---
-  (相对估值: 0 formulas)
-
---- Sheet "杜邦分析" 1x1 ---
-  (杜邦分析: 0 formulas)
-
---- Sheet "历史报表(单季)" 73x33 ---
-  (历史报表(单季): 0 formulas)
-
---- Sheet "输出报告" 127x12 ---
-  (输出报告: 0 formulas)
-
---- Sheet "创建预测sheet" 10x9 ---
-  (创建预测sheet: 0 formulas)
-
-========== WindEvaluator2_EN.xls ==========
-
---- Sheet "Front Page" 39x26 ---
-  (Front Page: 0 formulas)
-
---- Sheet "Instruction" 49x14 ---
-  (Instruction: 0 formulas)
-
---- Sheet "Historical Data(Simplified)" 151x13 ---
-  (Historical Data(Simplified): 0 formulas)
-
---- Sheet "Historical Data(Original)" 568x14 ---
-  (Historical Data(Original): 0 formulas)
-
---- Sheet "Underlying Assumptions" 102x24 ---
-  (Underlying Assumptions: 0 formulas)
-
---- Sheet "Revenue" 141x15 ---
-  (Revenue: 0 formulas)
-
---- Sheet "Investment" 155x49 ---
-  (Investment: 0 formulas)
-
---- Sheet "Financing" 115x19 ---
-  (Financing: 0 formulas)
-
---- Sheet "Forecast IS" 92x19 ---
-  (Forecast IS: 0 formulas)
-
---- Sheet "Forecast BS" 449x34 ---
-  (Forecast BS: 0 formulas)
-
---- Sheet "Forecast CS" 90x26 ---
+========== PE-Band_EN.xls ==========
+  [PE-Band(Mainland Stocks)!$N$1] =s_info_compnameeng(C5)
+  [PE-Band(Mainland Stocks)!$C$8] =TODAY()-365*5
+  [PE-Band(Mainland Stocks)!$C$9] =TODAY()
+  [PE-Band(Mainland Stocks)!$O$11] =IF(C7="PB","Latest Filing","TTM")
+  [PE-Band(Mainland Stocks)!$B$12] =CONCATENATE("Latest ",IF(C7="PE","EPS",IF(C7="PB","BPS",IF(C7="PS","ORPS",IF(C7="PCF","CFPS","")))))
+  [PE-Band(Mainland Stocks)!$B$14] =C7&" Set"
+  [PE-Band(Mainland Stocks)!$B$15] =C7&" Multiple Interval"
+  [PE-Band(Mainland Stocks)!$B$16] ="Minimum " & C7
+  [PE-Band(Mainland Stocks)!$O$16] =IF(IsStockInd(C5),"","Standard Estimation")
+ "Forecast CS" 90x26 ---
   (Forecast CS: 0 formulas)
 
 --- Sheet "Financial Analysis" 136x25 ---
