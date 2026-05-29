@@ -40,17 +40,19 @@ Same names as wind-mcp for drop-in compatibility:
 
 ## Deployment mode: ISOLATE vs attach
 
-Set by env var `WIND_EXCEL_MCP_ISOLATE` (default `1`). This choice is **deployment-critical** — some handlers need the Wind main-client **service connection** that only the user's interactively-logged-in Excel carries; a spawned isolated Excel has the formula (xla) path but NOT that service.
+Set by env var `WIND_EXCEL_MCP_ISOLATE` (default `1`). **Recommended: ISOLATE (`1`).**
 
-| | `ISOLATE=1` (default) | `ISOLATE=0` (attach) |
+| | `ISOLATE=1` (default, recommended) | `ISOLATE=0` (attach) |
 |---|---|---|
 | Excel used | spawns its own hidden Excel | attaches to your running Excel |
-| Safety | high — a crash/heavy call can't touch your workbook | shares your live Excel |
-| WSD / WSS / WSET / EDB / TDays / holders / stock_connect | ✅ work | ✅ work |
-| **estimates (`west_*`)** | ❌ hangs at `Fetching...` | ✅ work |
-| **realtime (RTD)** | ❌ no service | ✅ work |
+| Safety | high — a crash/heavy call can't touch your workbook | shares your live Excel (a crash takes unsaved work with it) |
+| WSD / WSS / WSET / EDB / TDays / holders / stock_connect | ✅ | ✅ |
+| **estimates (`west_*`)** | ✅ | ✅ |
+| **realtime (RTD)** | ✅ | ✅ |
 
-**Rule of thumb:** if your workflow needs analyst estimates or realtime quotes, you MUST deploy with `WIND_EXCEL_MCP_ISOLATE=0`. Otherwise those two silently return `Fetching...`. Everything else (historical / snapshot / index constituents / macro / holders) works in either mode.
+**ISOLATE supports the full feature set, including estimates and realtime.** Verified live 2026-05-29 in a spawned hidden Excel: `WDF.Addin` COM auto-connects (RTD returned a live MU.O / 600519.SH quote) and `west_*` estimates resolve normally. Both modes still require the Wind **terminal** to be logged in (isolate just doesn't need an Excel *window* open). Prefer ISOLATE: it gives full functionality with your interactive Excel fully insulated from any crash.
+
+(An earlier note claimed estimates/realtime needed attach — that was based on a single transient `Fetching...` and was wrong; corrected 2026-05-29.)
 
 (WEQS / `wind_run_screen` is `BackendUnsupported` regardless of mode — it crashes Excel when driven via COM. Run saved screens manually in the Wind terminal.)
 

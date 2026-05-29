@@ -11,7 +11,28 @@ Run:
 """
 
 import logging
+import os
 import sys
+
+# ============================================================
+# Headless bootstrap — MUST run before any FastMCP / uvicorn import.
+#
+# Under pythonw.exe (no console), sys.stdout / sys.stderr are None.
+# uvicorn writes its startup banner to stdout/stderr and crashes
+# silently when they're None. Redirect to the --log-file if provided,
+# else to NUL, so uvicorn can boot without seeing a None stream.
+# (Mirrors the ifind-mcp deployment pattern; needed for the Task
+# Scheduler pythonw headless launch.)
+# ============================================================
+if sys.stdout is None or sys.stderr is None:
+    _headless_sink_path = os.devnull
+    for _arg in sys.argv:
+        if _arg.startswith("--log-file="):
+            _headless_sink_path = _arg.split("=", 1)[1]
+            break
+    _sink = open(_headless_sink_path, "a", encoding="utf-8", buffering=1)
+    sys.stdout = _sink
+    sys.stderr = _sink
 
 from mcp.server.fastmcp import FastMCP
 
