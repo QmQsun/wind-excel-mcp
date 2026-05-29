@@ -15,12 +15,28 @@ from .historical import handle_historical
 from .snapshot import handle_snapshot
 
 
-# Compact field set for company profile snapshot
-PROFILE_SNAP_FIELDS = (
-    "sec_name,industry_sw,exch_eng,founddate,latestissueprice,"
-    "close,mkt_cap_ard,pe_ttm,pb_lf,roe_ttm2,profit_ttm,or_ttm,"
-    "yoyprofit,yoy_or,debttoassets,dividendyield2"
-)
+# Split into resilient sub-groups so a single license-restricted field
+# (e.g. industry_sw, est_*) can't fail the whole composite call. Each group
+# is fetched separately; failures are caught and that group's fields
+# return None in the merged result.
+PROFILE_FIELD_GROUPS: list[tuple[str, str]] = [
+    # (label, comma-separated fields)
+    ("basic",        "sec_name,exch_eng,founddate,latestissueprice"),
+    ("price",        "close,mkt_cap_ard,pe_ttm,pb_lf"),
+    ("fundamentals", "roe_ttm2,profit_ttm,or_ttm,yoyprofit,yoy_or,debttoassets,dividendyield2"),
+    ("industry",     "industry_sw,industry_gics"),  # often license-restricted
+]
+
+
+def _last_trading_day_iso() -> str:
+    """Most recent weekday before today (good-enough proxy for last trade day;
+    skips weekends — doesn't catch exchange holidays but rare enough to ignore
+    at the company_profile level)."""
+    from datetime import timedelta
+    d = datetime.now().date() - timedelta(days=1)
+    while d.weekday() >= 5:  # Sat=5, Sun=6
+        d -= timedelta(days=1)
+    return d.strftime("%Y%m%d")
 
 
 def handle_company_profile(params: CompanyProfileInput) -> dict:
@@ -30,18 +46,31 @@ def handle_company_profile(params: CompanyProfileInput) -> dict:
     codes = validate_wind_codes([raw])
     code = codes[0]
 
-    # 1) Cross-sectional snapshot — needs explicit tradeDate or Wind returns
-    # '无法读取数据!' for many fundamental fields under real-time mode.
-    today = datetime.now().date()
-    snap = handle_snapshot(
-        SnapshotInput(
-            codes=code,
-            fields=PROFILE_SNAP_FIELDS,
-            options=f"tradeDate={today.strftime('%Y%m%d')}",
-            response_format=params.response_format,
-        )
-    )
-    snap_row = snap[0] if snap else {"code": code}
+    # Use last weekday, not today — during market hours today's fundamental
+    # fields (pe_ttm/pb_lf/etc.) return '无法读取数据!' because they're not
+    # finalized yet.
+    last_trade_iso = _last_trading_day_iso()
+
+    # 1) Multi-group snapshot — fetch each group independently so a single
+    #    license-restricted field doesn't drop the whole call.
+    snap_row: dict[str, Any] = {"code": code}
+    for label, fields in PROFILE_FIELD_GROUPS:
+        try:
+            sub = handle_snapshot(
+                SnapshotInput(
+                    codes=code,
+                    fields=fields,
+                    options=f"tradeDate={last_trade_iso}",
+                    response_format=params.response_format,
+                )
+            )
+            if sub and isinstance(sub[0], dict):
+                snap_row.update({k: v for k, v in sub[0].items() if k != "code"})
+        except Exception as e:
+            # Group failed — fill its fields with None to keep schema consistent
+            for f in fields.split(","):
+                snap_row[f.strip()] = None
+            snap_row[f"_{label}_error"] = str(e)
 
     # 2) 30-day price history
     today = datetime.now().date()

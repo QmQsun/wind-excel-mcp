@@ -1,14 +1,31 @@
-"""wind_get_estimates handler — analyst estimates via WSS."""
+"""wind_get_estimates handler — analyst estimates via WSS.
+
+⚠ Subscription warning: the est_* / wrating_* field families require Wind's
+analyst-estimates database license. On accounts without it, Wind returns
+'无法读取数据!' regardless of options. Probed extensively 2026-05-29 on
+account B: every combination of year=, tradeDate=, tradingDate= for
+est_eps_fy1 / wrating_avg returned the same error, while non-estimate
+fields on the same WSS call worked. Handler is correct; failure is at the
+license layer.
+"""
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from ..core.converter import ensure_wind_codes
+from ..core.exceptions import FormulaError
 from ..core.excel_app import get_session
 from ..core.formula import build_wss_formula, evaluate_spill
 from ..core.validators import validate_wind_codes
 from ..models.inputs import EstimatesInput
 from .snapshot import _safe_num
+
+
+def _last_trading_day_iso() -> str:
+    d = datetime.now().date() - timedelta(days=1)
+    while d.weekday() >= 5:
+        d -= timedelta(days=1)
+    return d.strftime("%Y%m%d")
 
 
 def handle_estimates(params: EstimatesInput) -> list[dict]:
@@ -18,14 +35,12 @@ def handle_estimates(params: EstimatesInput) -> list[dict]:
     codes = validate_wind_codes(raw)
     fields = list(params.metrics)
 
-    # est_* fields require year= and/or tradingDate= options or Wind returns
-    # '无法读取数据!'. Default to current fiscal year + most recent trade date
-    # if caller didn't specify.
+    # Default to current fiscal year + most recent trading day.
     opts = params.options or ""
     if "year=" not in opts.lower():
         opts = (opts + ";" if opts else "") + f"year={datetime.now().year}"
     if "tradingdate=" not in opts.lower() and "tradedate=" not in opts.lower():
-        opts += f";tradingDate={datetime.now().strftime('%Y%m%d')}"
+        opts += f";tradeDate={_last_trading_day_iso()}"
 
     formula = build_wss_formula(codes, fields, opts)
     rows = evaluate_spill(

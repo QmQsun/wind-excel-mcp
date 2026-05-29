@@ -256,13 +256,13 @@ def main() -> int:
     ), only)
 
     # ── Intraday: WST ticks ─────────────────────────────────────────────
-    # Tick data is heavy — keep window very short.
+    # Tick history retention is short; use a recent trading day.
     _run("wst_ticks", lambda: handle_ticks(
         TicksInput(
             codes="600030.SH",
             fields="last,volume,amt",
-            begin_time="2026-05-22 09:30:00",
-            end_time="2026-05-22 09:31:00",
+            begin_time="2026-05-27 09:30:00",
+            end_time="2026-05-27 09:35:00",
         )
     ), only)
 

@@ -65,18 +65,37 @@ def _wset_call(table: str, options: str) -> list[dict]:
 
 
 def handle_holders(params: HoldersInput) -> list[dict]:
+    from datetime import date, timedelta
+
     table = HOLDER_TABLE_MAP.get(params.holder_type)
     if not table:
         raise ValueError(
             f"Unknown holder_type {params.holder_type!r}. Valid: {list(HOLDER_TABLE_MAP)}"
         )
 
+    # Holder tables typically need an explicit rptDate (年报/季报 cutoff) or
+    # Wind returns '无法读取数据!'. Default to the most recent quarter-end if
+    # caller didn't specify.
+    def _most_recent_quarter_end() -> str:
+        today = date.today()
+        # Quarter ends: 3-31, 6-30, 9-30, 12-31
+        candidates = [
+            date(today.year, 3, 31), date(today.year, 6, 30),
+            date(today.year, 9, 30), date(today.year, 12, 31),
+            date(today.year - 1, 12, 31),
+        ]
+        # Use the latest one that's already past
+        past = [d for d in candidates if d < today]
+        return max(past).strftime("%Y%m%d")
+
     codes = _coerce_codes_list(params.codes)
     all_rows: list[dict] = []
     for code in codes:
-        opts = params.options
+        opts = params.options or ""
         if "windcode=" not in opts.lower():
             opts = (opts + ";" if opts else "") + f"windcode={code}"
+        if "rptdate=" not in opts.lower():
+            opts += f";rptDate={_most_recent_quarter_end()}"
         rows = _wset_call(table, opts)
         for r in rows:
             r.setdefault("source_code", code)
