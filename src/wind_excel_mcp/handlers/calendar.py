@@ -32,12 +32,15 @@ def handle_calendar(params: EventCalendarInput) -> list[dict]:
     opts = ";".join([opts] + extra) if extra else opts
 
     formula = build_wset_formula(table, opts)
+    # 30s cap: unknown table_name or bad option keys make Wind stuck at empty
+    # forever instead of returning an error. Tight cap fails fast so the
+    # caller can correct the table name without ruining the session.
     block = evaluate_spill(
         formula,
         address="A1",
         expected_rows=5000,
         expected_cols=20,
-        timeout_s=90.0,
+        timeout_s=30.0,
         session=get_session(),
     )
     if not block:

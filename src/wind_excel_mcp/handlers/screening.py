@@ -17,12 +17,14 @@ def handle_screen(params: ScreenInput) -> list[dict]:
     return empty.
     """
     formula = f'=WEQS({_q(params.filter_name)},"")'
+    # Tight 20s cap: WEQS schemes are account-bound; an unknown filter_name
+    # hangs at 'Fetching...' indefinitely otherwise, poisoning the session.
     block = evaluate_spill(
         formula,
         address="A1",
         expected_rows=10_000,
         expected_cols=10,
-        timeout_s=90.0,
+        timeout_s=20.0,
         session=get_session(),
     )
     if not block:

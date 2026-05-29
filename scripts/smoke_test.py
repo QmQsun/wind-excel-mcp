@@ -16,8 +16,13 @@ import time
 import traceback
 from pathlib import Path
 
-sys.stdout.reconfigure(encoding="utf-8")  # type: ignore[attr-defined]
+sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)  # type: ignore[attr-defined]
+sys.stderr.reconfigure(encoding="utf-8", line_buffering=True)  # type: ignore[attr-defined]
 os.environ.setdefault("PYTHONIOENCODING", "utf-8")
+# Make logging output land in stream with the section headers, sorted by time
+import logging as _logging
+_logging.basicConfig(level=_logging.WARNING, format="[%(levelname)s] %(message)s",
+                     stream=sys.stdout, force=True)
 
 # Allow running from repo root without install
 HERE = Path(__file__).resolve().parent.parent
@@ -44,10 +49,10 @@ def _argparse() -> tuple[set[str] | None, bool]:
 
 
 def _section(name: str) -> None:
-    print()
-    print("=" * 70)
-    print(f"  {name}")
-    print("=" * 70)
+    print(flush=True)
+    print("=" * 70, flush=True)
+    print(f"  {name}", flush=True)
+    print("=" * 70, flush=True)
 
 
 def _summarize(rows) -> None:
@@ -97,25 +102,60 @@ def main() -> int:
 
     # Late imports so traceback above includes them
     from wind_excel_mcp.core.excel_app import get_session, shutdown_session
+    from wind_excel_mcp.core.exceptions import BackendUnsupported
+    from wind_excel_mcp.handlers.calendar import handle_calendar
+    from wind_excel_mcp.handlers.composite import handle_company_profile
+    from wind_excel_mcp.handlers.dataset import handle_dataset
     from wind_excel_mcp.handlers.dates import (
         handle_date_offset,
         handle_days_count,
         handle_trading_days,
     )
-    from wind_excel_mcp.handlers.dataset import handle_dataset
+    from wind_excel_mcp.handlers.estimates import handle_estimates
     from wind_excel_mcp.handlers.historical import handle_historical
+    from wind_excel_mcp.handlers.holders import handle_holders
     from wind_excel_mcp.handlers.macro import handle_macro
+    from wind_excel_mcp.handlers.minute_bars import handle_minute_bars
+    from wind_excel_mcp.handlers.portfolio import (
+        handle_portfolio_report,
+        handle_portfolio_series,
+        handle_portfolio_snapshot,
+    )
     from wind_excel_mcp.handlers.realtime import handle_realtime
+    from wind_excel_mcp.handlers.screening import (
+        handle_dynamic_screen,
+        handle_screen,
+    )
+    from wind_excel_mcp.handlers.sector import (
+        handle_sector_series,
+        handle_sector_snapshot,
+    )
     from wind_excel_mcp.handlers.snapshot import handle_snapshot
+    from wind_excel_mcp.handlers.stock_connect import handle_stock_connect
+    from wind_excel_mcp.handlers.ticks import handle_ticks
     from wind_excel_mcp.models.enums import DayType, Periodicity, TradingCalendar
     from wind_excel_mcp.models.inputs import (
+        CompanyProfileInput,
         DateOffsetInput,
-        DaysCountInput,
         DatasetInput,
+        DaysCountInput,
+        DynamicScreenInput,
+        EstimatesInput,
+        EventCalendarInput,
         HistoricalInput,
+        HoldersInput,
         MacroInput,
+        MinuteBarsInput,
+        PortfolioReportInput,
+        PortfolioSeriesInput,
+        PortfolioSnapshotInput,
         RealtimeInput,
+        ScreenInput,
+        SectorSeriesInput,
+        SectorSnapshotInput,
         SnapshotInput,
+        StockConnectInput,
+        TicksInput,
         TradingDaysInput,
     )
 
@@ -193,9 +233,6 @@ def main() -> int:
     ), only)
 
     # ── EDB (the trophy) ─────────────────────────────────────────────────
-    # M5567876 = China GDP current price; confirmed accessible on this Wind
-    # account by the wizard-replica probe. M001620326 returns "无此数据权限"
-    # so use it sparingly to validate the error path, not the happy path.
     _run("edb_cn_gdp_qtr", lambda: handle_macro(
         MacroInput(
             codes="M5567876",
@@ -204,6 +241,134 @@ def main() -> int:
             names=["中国:GDP:现价:当季值"],
             units=["亿元"],
             freqs=[5],
+        )
+    ), only)
+
+    # ── Intraday: WSI minute bars ───────────────────────────────────────
+    _run("wsi_minute_bars", lambda: handle_minute_bars(
+        MinuteBarsInput(
+            codes="600030.SH",
+            fields="open,high,low,close,volume",
+            begin_time="2026-05-22 09:30:00",
+            end_time="2026-05-22 10:00:00",
+            options="BarSize=5",
+        )
+    ), only)
+
+    # ── Intraday: WST ticks ─────────────────────────────────────────────
+    # Tick data is heavy — keep window very short.
+    _run("wst_ticks", lambda: handle_ticks(
+        TicksInput(
+            codes="600030.SH",
+            fields="last,volume,amt",
+            begin_time="2026-05-22 09:30:00",
+            end_time="2026-05-22 09:31:00",
+        )
+    ), only)
+
+    # ── Analyst estimates (WSS with est_* fields) ───────────────────────
+    _run("estimates_csi300_top", lambda: handle_estimates(
+        EstimatesInput(
+            codes="600519.SH,000858.SZ,600036.SH",
+            metrics=["est_eps_fy1", "est_eps_fy2", "wrating_avg",
+                     "wrating_targetprice_avg"],
+        )
+    ), only)
+
+    # ── Holders (WSET TenHolders) ───────────────────────────────────────
+    _run("holders_top10", lambda: handle_holders(
+        HoldersInput(
+            codes="600030.SH",
+            holder_type="top10_holder",
+            options="rptDate=20241231",
+        )
+    ), only)
+
+    # ── Calendar: dividend / ipo / restricted / earnings ────────────────
+    _run("calendar_dividend", lambda: handle_calendar(
+        EventCalendarInput(
+            event_type="dividend",
+            begin_date="2026-04-01",
+            end_date="2026-05-23",
+        )
+    ), only)
+
+    _run("calendar_ipo", lambda: handle_calendar(
+        EventCalendarInput(
+            event_type="ipo",
+            begin_date="2026-04-01",
+            end_date="2026-05-23",
+        )
+    ), only)
+
+    # ── Stock Connect: per-stock northbound hold ────────────────────────
+    _run("stock_connect_perstock", lambda: handle_stock_connect(
+        StockConnectInput(
+            codes="600030.SH,000858.SZ",
+            options="tradeDate=20260522",
+        )
+    ), only)
+
+    # ── Composite: wind_company_profile (WSS + WSD x 2) ─────────────────
+    _run("company_profile", lambda: handle_company_profile(
+        CompanyProfileInput(codes="600030.SH")
+    ), only)
+
+    # ── Dynamic screen (WSS + filter) ───────────────────────────────────
+    _run("dynamic_screen_top10", lambda: handle_dynamic_screen(
+        DynamicScreenInput(
+            universe="codes:600519.SH,000858.SZ,600036.SH,601318.SH,600030.SH",
+            fields=["close", "pe_ttm", "mkt_cap_ard"],
+            filters=[{"field": "pe_ttm", "op": "between", "value": [5, 60]}],
+            rank_by="mkt_cap_ard",
+            rank_descending=True,
+            top_n=3,
+        )
+    ), only)
+
+    # ── WEQS saved screen (likely 'no such filter on this account') ─────
+    _run("weqs_screen", lambda: handle_screen(
+        ScreenInput(filter_name="default_screen_001")
+    ), only)
+
+    # ── Sector handlers: known BackendUnsupported — verify clean error ──
+    _run("sector_series_index", lambda: handle_sector_series(
+        SectorSeriesInput(
+            codes="000300.SH",
+            fields="pe_ttm",
+            begin_date="2026-04-01",
+            end_date="2026-05-23",
+        )
+    ), only)
+
+    _run("sector_snap_index", lambda: handle_sector_snapshot(
+        SectorSnapshotInput(codes="000300.SH", fields="pe_ttm")
+    ), only)
+
+    # ── Portfolio (WPF/WPS/WPD) — requires PMS/AMS license ──────────────
+    _run("portfolio_snapshot", lambda: handle_portfolio_snapshot(
+        PortfolioSnapshotInput(
+            portfolio_name="test_portfolio",
+            fields="nav,return_1d,total_asset",
+            options="view=AMS",
+        )
+    ), only)
+
+    _run("portfolio_series", lambda: handle_portfolio_series(
+        PortfolioSeriesInput(
+            portfolio_name="test_portfolio",
+            fields="nav,return_acc",
+            begin_date="2026-04-01",
+            end_date="2026-05-23",
+            options="view=AMS;Period=D",
+        )
+    ), only)
+
+    _run("portfolio_report", lambda: handle_portfolio_report(
+        PortfolioReportInput(
+            product_name="test_portfolio",
+            table_name="Performance",
+            options="view=AMS",
         )
     ), only)
 

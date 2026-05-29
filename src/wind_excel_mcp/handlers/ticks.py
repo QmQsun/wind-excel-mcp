@@ -47,7 +47,11 @@ def handle_ticks(params: TicksInput) -> list[dict]:
         address="A1",
         expected_rows=200_000,
         expected_cols=len(fields) + 2,
-        timeout_s=300.0,
+        # 30s cap: tick history beyond Wind's retention (~5 trading days for
+        # most accounts) returns 'Fetching...' forever; capping prevents one
+        # bad WST request from poisoning the Wind session for everything
+        # that follows.
+        timeout_s=30.0,
         session=get_session(),
     )
     out: list[dict] = []
