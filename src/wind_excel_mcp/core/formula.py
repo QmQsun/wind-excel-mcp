@@ -365,9 +365,41 @@ def build_wss_formula(
     return f'=WSS({_q(c)},{_q(f)},{_q(options)})'
 
 
-def build_wset_formula(table: str, options: str = "") -> str:
-    """`=WSET(table, options)`."""
-    return f'=WSET({_q(table)},{_q(options)})'
+def build_wset_formula(
+    table: str,
+    options: str = "",
+    *,
+    fields: list[str] | str | None = None,
+) -> str:
+    """`=WSET(table, opt1, opt2, …)` — multi-positional ParamArray form.
+
+    Wind's wizard-generated WSET formulas split each `key=value` option into
+    its own positional ParamArray arg. We do the same because:
+
+      1. `field=` selects which columns to return AND triggers Wind's full
+         array-return path (without it, new Excel sometimes refuses to spill
+         and returns a scalar).
+      2. Single-string `options="...;field=close,pe_ttm"` fails with
+         '参数错误' because Wind parses the comma inside `field=` as the next
+         positional arg.
+
+    `options` may still be the legacy `";"`-joined string for callers that
+    haven't migrated yet — we split it into individual args here.
+    """
+    args = [_q(table)]
+    # Split the joined options into per-pair args
+    if options:
+        for pair in options.split(";"):
+            pair = pair.strip()
+            if pair:
+                args.append(_q(pair))
+    # Inject field= if caller passed an explicit list
+    if fields is not None:
+        flist = ",".join(fields) if isinstance(fields, list) else fields
+        # Don't double-add if caller already had field= in options
+        if not any(a.lower().lstrip('"').startswith("field=") for a in args):
+            args.append(_q(f"field={flist}"))
+    return "=WSET(" + ",".join(args) + ")"
 
 
 def build_tdays_formula(begin: str, end: str = "", options: str = "") -> str:

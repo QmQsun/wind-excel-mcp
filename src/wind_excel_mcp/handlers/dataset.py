@@ -95,7 +95,18 @@ def _looks_like_header_row(row: list[Any]) -> bool:
 
 
 def handle_dataset(params: DatasetInput) -> list[dict]:
-    formula = build_wset_formula(params.table_name, params.options)
+    # Use the multi-positional form WITH explicit `field=` whenever we know
+    # the table's column set — that's how Wind's own wizard generates these,
+    # and empirically it's the only form that reliably triggers array spill
+    # (single-string options breaks on `field=...,...` because the commas
+    # confuse Wind's option parser; the no-field form returns scalar
+    # broadcast in modern Excel).
+    known_headers = _WSET_HEADERS.get(params.table_name.strip().lower())
+    formula = build_wset_formula(
+        params.table_name,
+        params.options,
+        fields=known_headers,  # auto-injects field=<cols> if known
+    )
     sess = get_session()
     # WSET spill is sensitive to cell context (formats, prior calc-chain
     # references). Empirically, anchoring at a deep row with ClearAll-cleared
