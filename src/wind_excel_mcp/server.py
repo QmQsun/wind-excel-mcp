@@ -249,12 +249,15 @@ def wind_portfolio_series(params: PortfolioSeriesInput) -> str:
 
 def main():
     if "--http" in sys.argv or "--sse" in sys.argv:
+        host = "127.0.0.1"  # loopback only — no LAN exposure / firewall prompt
         port = 8080
         for arg in sys.argv:
             if arg.startswith("--port="):
                 port = int(arg.split("=")[1])
+            elif arg.startswith("--host="):
+                host = arg.split("=", 1)[1]
         transport = "streamable-http" if "--http" in sys.argv else "sse"
-        mcp.settings.host = "0.0.0.0"
+        mcp.settings.host = host
         mcp.settings.port = port
         mcp.run(transport=transport)
     else:
