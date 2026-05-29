@@ -38,9 +38,27 @@ Same names as wind-mcp for drop-in compatibility:
 - `wind_company_profile`
 - `wind_portfolio_report`, `wind_portfolio_snapshot`, `wind_portfolio_series` (require PMS/AMS license; set `WIND_EXCEL_MCP_NO_PORTFOLIO=1` to skip)
 
+## Deployment mode: ISOLATE vs attach
+
+Set by env var `WIND_EXCEL_MCP_ISOLATE` (default `1`). This choice is **deployment-critical** — some handlers need the Wind main-client **service connection** that only the user's interactively-logged-in Excel carries; a spawned isolated Excel has the formula (xla) path but NOT that service.
+
+| | `ISOLATE=1` (default) | `ISOLATE=0` (attach) |
+|---|---|---|
+| Excel used | spawns its own hidden Excel | attaches to your running Excel |
+| Safety | high — a crash/heavy call can't touch your workbook | shares your live Excel |
+| WSD / WSS / WSET / EDB / TDays / holders / stock_connect | ✅ work | ✅ work |
+| **estimates (`west_*`)** | ❌ hangs at `Fetching...` | ✅ work |
+| **realtime (RTD)** | ❌ no service | ✅ work |
+
+**Rule of thumb:** if your workflow needs analyst estimates or realtime quotes, you MUST deploy with `WIND_EXCEL_MCP_ISOLATE=0`. Otherwise those two silently return `Fetching...`. Everything else (historical / snapshot / index constituents / macro / holders) works in either mode.
+
+(WEQS / `wind_run_screen` is `BackendUnsupported` regardless of mode — it crashes Excel when driven via COM. Run saved screens manually in the Wind terminal.)
+
 ## Status (2026-05-29)
 
-All 22 handlers implemented. WSD / EDB / RTD validated live. WSS / WSET / TDAYS code shipped but exhibit `#NA` session-degradation after repeated Excel calls — see `OVERNIGHT_REPORT.md` and `START_HERE.md` for the recommended morning verification flow.
+All 22 handlers implemented. Cross-checked value-for-value against **wind-mcp** (WindPy backend) on 2026-05-22 data: `historical`, `snapshot`, `dataset` (CSI300 weights), `days_count`, and `macro` (EDB GDP) **match exactly** — Excel-add-in path is accurate. `estimates` / `holders` returned sane live data but couldn't be cross-checked (the comparison wind-mcp account lacked those WSS indicator permissions). See HANDOFF for the full cross-check table.
+
+Known behavioral notes: EDB ignores `begin_date` (returns the full history; trim client-side); `stock_connect` here is **southbound** (`hks_share_*`, mainland holding of HK stocks), not northbound.
 
 ## Run
 
