@@ -14,6 +14,7 @@ import os
 import sys
 import time
 import traceback
+from datetime import datetime
 from pathlib import Path
 
 sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)  # type: ignore[attr-defined]
@@ -256,13 +257,15 @@ def main() -> int:
     ), only)
 
     # ── Intraday: WST ticks ─────────────────────────────────────────────
-    # Tick history retention is short; use a recent trading day.
+    # Wind tick retention = CURRENT trading day only. Requesting a past date
+    # hangs at 'Fetching...' forever (probed 2026-05-29). Use today's session.
+    _today = datetime.now().strftime("%Y-%m-%d")
     _run("wst_ticks", lambda: handle_ticks(
         TicksInput(
             codes="600030.SH",
-            fields="last,volume,amt",
-            begin_time="2026-05-27 09:30:00",
-            end_time="2026-05-27 09:35:00",
+            fields="last,volume",
+            begin_time=f"{_today} 09:30:00",
+            end_time=f"{_today} 09:35:00",
         )
     ), only)
 

@@ -47,10 +47,13 @@ def handle_ticks(params: TicksInput) -> list[dict]:
         address="A1",
         expected_rows=200_000,
         expected_cols=len(fields) + 2,
-        # 30s cap: tick history beyond Wind's retention (~5 trading days for
-        # most accounts) returns 'Fetching...' forever; capping prevents one
-        # bad WST request from poisoning the Wind session for everything
-        # that follows.
+        # 30s cap. Two ways a WST request hangs at 'Fetching...' forever
+        # (probed live 2026-05-29):
+        #   1. begin/end on a PAST date — Wind tick retention is the CURRENT
+        #      trading day only; any prior date never resolves.
+        #   2. certain field COMBINATIONS (e.g. last,volume,amt together) hang
+        #      even though each field works alone — a Wind backend quirk.
+        # Capping prevents one bad WST request from poisoning the session.
         timeout_s=30.0,
         session=get_session(),
     )

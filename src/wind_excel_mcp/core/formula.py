@@ -243,6 +243,55 @@ def evaluate_scalar(
     return read_cell(cell)
 
 
+def evaluate_batch(
+    formulas: dict[str, str],
+    *,
+    timeout_s: float = 30.0,
+    session: Optional[ExcelSession] = None,
+) -> dict[str, Any]:
+    """Write many scalar formulas at once, single CalculateFull, read all back.
+
+    `formulas` maps cell address → formula. Returns {address: value}. Unlike
+    calling `evaluate_scalar` N times, this pays the clear/calc/poll cost ONCE
+    for the whole batch — the win is large when N is in the tens (e.g. holders
+    writes 40 per-rank UDFs).
+
+    A cell that ends in a Wind/Excel error state is returned as its raw .Text
+    string (callers filter via their own _safe()); it does NOT abort the batch.
+    Polling waits until every cell has left the 'pending' (Fetching) state or
+    the timeout elapses; cells still pending at timeout return their last text.
+    """
+    sess = session or get_session()
+    sht = sess.scratch
+    sess.clear_scratch()
+    cells: dict[str, xw.Range] = {}
+    with sess.manual_calc():
+        for addr, formula in formulas.items():
+            cells[addr] = write_cell(sht, addr, formula)
+        sess.calculate_full()
+
+    time.sleep(0.3)  # CalculateFull is async; let the first values land
+    deadline = time.monotonic() + timeout_s
+    pending = set(formulas)
+    interval = 0.2
+    while pending and time.monotonic() < deadline:
+        still_pending = set()
+        for addr in pending:
+            try:
+                kind = _classify_cell_text(cells[addr].api.Text)
+            except Exception:
+                kind = "pending"
+            if kind == "pending":
+                still_pending.add(addr)
+        pending = still_pending
+        if not pending:
+            break
+        time.sleep(interval)
+        interval = min(interval * 1.5, 1.0)
+
+    return {addr: read_cell(cell) for addr, cell in cells.items()}
+
+
 def evaluate_spill(
     formula: str,
     *,

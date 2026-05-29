@@ -21,7 +21,7 @@ from typing import Any
 
 from ..core.converter import ensure_wind_codes
 from ..core.excel_app import get_session
-from ..core.formula import _q, evaluate_scalar
+from ..core.formula import _q, evaluate_batch
 from ..core.validators import validate_wind_codes
 from ..models.inputs import HoldersInput
 
@@ -81,44 +81,46 @@ def handle_holders(params: HoldersInput) -> list[dict]:
 
     # Determine whether the user wants tradable-only variants
     is_tradable = params.holder_type == "top10_tradable_holder"
+    name_fn = "S_Holder_LiqName" if is_tradable else "S_Holder_Name"
+    qty_fn = "S_Holder_LiqQuantity" if is_tradable else "S_Holder_Quantity"
+
+    # Build all per-rank formulas up front, then evaluate in ONE batch
+    # (single clear/calc/poll) instead of 40 sequential scalar calls per code.
+    # Layout: col A=name, B=shares, C=pct, D=category; each code gets an
+    # 11-row stripe (10 ranks + 1 gap) so codes never collide.
+    cols = {"holder_name": "A", "holding_shares": "B",
+            "holding_ratio": "C", "share_category": "D"}
+    fns = {"holder_name": name_fn, "holding_shares": qty_fn,
+           "holding_ratio": "S_Holder_Pct", "share_category": "S_Holder_ShareCategory"}
+
+    formulas: dict[str, str] = {}
+    addr_index: dict[str, tuple[str, int, str]] = {}  # addr -> (code, rank, key)
+    for ci, code in enumerate(codes):
+        for rank in range(1, 11):
+            excel_row = ci * 11 + rank
+            for key, col in cols.items():
+                addr = f"{col}{excel_row}"
+                formulas[addr] = f'={fns[key]}({_q(code)},{_q(rpt_date)},{rank})'
+                addr_index[addr] = (code, rank, key)
+
+    # 40 UDFs/code at ~0.1s settle each → generous 15s/code cap.
+    values = evaluate_batch(
+        formulas, timeout_s=max(15.0, 8.0 * len(codes)), session=sess
+    )
+
+    # Reassemble into per-(code, rank) rows
+    rows_by_key: dict[tuple[str, int], dict[str, Any]] = {}
+    for addr, (code, rank, key) in addr_index.items():
+        row = rows_by_key.setdefault(
+            (code, rank),
+            {"source_code": code, "rpt_date": rpt_date, "rank": rank},
+        )
+        row[key] = _safe(values.get(addr))
 
     all_rows: list[dict] = []
     for code in codes:
-        # Fetch top-10 shareholders individually (rank 1..10)
         for rank in range(1, 11):
-            row: dict[str, Any] = {
-                "source_code": code,
-                "rpt_date": rpt_date,
-                "rank": rank,
-            }
-            try:
-                # Use Liq* (tradable) variants when requested
-                if is_tradable:
-                    name_fn = "S_Holder_LiqName"
-                    qty_fn = "S_Holder_LiqQuantity"
-                else:
-                    name_fn = "S_Holder_Name"
-                    qty_fn = "S_Holder_Quantity"
-
-                row["holder_name"] = _safe(evaluate_scalar(
-                    f'={name_fn}({_q(code)},{_q(rpt_date)},{rank})',
-                    address=f"A{rank}", timeout_s=10.0, session=sess,
-                ))
-                row["holding_shares"] = _safe(evaluate_scalar(
-                    f'={qty_fn}({_q(code)},{_q(rpt_date)},{rank})',
-                    address=f"B{rank}", timeout_s=10.0, session=sess,
-                ))
-                row["holding_ratio"] = _safe(evaluate_scalar(
-                    f'=S_Holder_Pct({_q(code)},{_q(rpt_date)},{rank})',
-                    address=f"C{rank}", timeout_s=10.0, session=sess,
-                ))
-                row["share_category"] = _safe(evaluate_scalar(
-                    f'=S_Holder_ShareCategory({_q(code)},{_q(rpt_date)},{rank})',
-                    address=f"D{rank}", timeout_s=10.0, session=sess,
-                ))
-            except Exception as e:
-                row["_error"] = str(e)
-
+            row = rows_by_key[(code, rank)]
             # Skip empty ranks (e.g. company has < 10 disclosed holders)
             if row.get("holder_name") is None and row.get("holding_shares") is None:
                 continue
