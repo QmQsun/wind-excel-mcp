@@ -333,6 +333,7 @@ class DateOffsetInput(BaseModel):
     day_type: DayType = Field(default=DayType.TRADING)
     period: Periodicity = Field(default=Periodicity.DAILY)
     calendar: TradingCalendar = Field(default=TradingCalendar.SSE)
+    response_format: ResponseFormat = Field(default=ResponseFormat.MARKDOWN)
 
 
 class DaysCountInput(BaseModel):
@@ -342,6 +343,7 @@ class DaysCountInput(BaseModel):
     end_date: str = Field(default="", description="End date.")
     day_type: DayType = Field(default=DayType.TRADING)
     calendar: TradingCalendar = Field(default=TradingCalendar.SSE)
+    response_format: ResponseFormat = Field(default=ResponseFormat.MARKDOWN)
 
 
 # === Composite Tools ===
