@@ -43,6 +43,19 @@ DEFAULT_XLA_PATH = os.environ.get(
     r"C:\Wind\Wind.NET.Client\WindNET\DataBrowse\XLA\WindFunc.xla",
 )
 
+# Isolation mode: when True (default), ALWAYS spawn our own hidden Excel
+# instead of attaching to the user's. This is the safer default because:
+#   - User's Excel session can't be killed by a heavy WSET / Wind crash
+#   - We don't leave a scratch sheet (even hidden) inside their workbook
+#   - We don't share session-state with their interactive Wind usage
+# Trade-offs (when isolated):
+#   - First call is ~2-3 s slower (spawn + addin load)
+#   - Extra ~200 MB RAM for our background Excel.exe
+#   - Per-machine WDF.Addin COM addin may not auto-connect in our fresh
+#     spawn (admin-only); xla path still works for everything except RTD
+# Set WIND_EXCEL_MCP_ISOLATE=0 to opt out (prefer attach for speed).
+ISOLATE_MODE = os.environ.get("WIND_EXCEL_MCP_ISOLATE", "1") not in ("0", "false", "False", "")
+
 # Excel manual / automatic calc constants
 XL_CALC_MANUAL = -4135
 XL_CALC_AUTOMATIC = -4105
@@ -137,21 +150,75 @@ class ExcelSession:
             self.app.api.CalculateFull()
 
     def shutdown(self) -> None:
-        """Close scratch book; quit Excel only if we spawned it."""
+        """Clean exit: delete OUR scratch sheet from the workbook; quit Excel
+        only if WE spawned it (never touch the user's running Excel beyond
+        removing the scratch sheet we added).
+        """
+        # 1. Always try to remove the scratch sheet we added — this is the
+        #    only cell-level footprint we leave inside the user's workbook.
         try:
-            if self._workbook is not None:
-                self._workbook.close()
+            self._delete_scratch_sheet()
         except Exception as e:
-            logger.debug("Workbook close failed (continuing): %s", e)
-        try:
-            if self._we_spawned and self.app is not None:
+            logger.debug("Scratch sheet delete failed (continuing): %s", e)
+
+        if self._we_spawned and self.app is not None:
+            # We own this Excel process — close all books (no prompts) and quit.
+            try:
+                self.app.api.DisplayAlerts = False
+                for wb in list(self.app.books):
+                    try:
+                        wb.close()
+                    except Exception:
+                        pass
+            except Exception as e:
+                logger.debug("Spawned book cleanup failed: %s", e)
+            try:
                 self.app.quit()
-        except Exception as e:
-            logger.debug("App quit failed (continuing): %s", e)
+            except Exception as e:
+                logger.debug("App quit failed (continuing): %s", e)
+        # If we attached, leave the user's Excel + workbook entirely alone.
+
         self.app = None
         self._workbook = None
         self._scratch_sht = None
         ExcelSession._instance = None  # allow re-init
+
+    def _delete_scratch_sheet(self) -> None:
+        """Surgical removal of our hidden scratch sheet from the workbook.
+
+        Handles the edge case where the workbook becomes empty after
+        removing our sheet (Excel refuses to delete the last sheet — we add
+        a placeholder temporarily).
+        """
+        if self._workbook is None or self.app is None:
+            return
+        try:
+            names = [s.name for s in self._workbook.sheets]
+        except Exception:
+            return
+        if SCRATCH_SHEET_NAME not in names:
+            return
+
+        prev_alerts = None
+        try:
+            prev_alerts = self.app.api.DisplayAlerts
+            self.app.api.DisplayAlerts = False
+
+            # If scratch is the only sheet, Excel won't let us delete it.
+            # Add a placeholder first, delete scratch, then leave the
+            # placeholder (avoid leaving a brand-new empty book they didn't
+            # ask for; this only happens when the workbook was already empty).
+            if len(names) == 1:
+                self._workbook.sheets.add("Sheet1")
+
+            self._workbook.sheets[SCRATCH_SHEET_NAME].delete()
+            logger.info("Removed scratch sheet %r", SCRATCH_SHEET_NAME)
+        finally:
+            if prev_alerts is not None:
+                try:
+                    self.app.api.DisplayAlerts = prev_alerts
+                except Exception:
+                    pass
 
     # ──────────────────────────────────────────────────────────────────────
     # Lifecycle internals
@@ -192,12 +259,28 @@ class ExcelSession:
             self._connect()  # re-init from scratch
 
     def _attach_or_spawn(self) -> None:
-        """Attach to an existing Excel if any, else spawn a hidden one."""
+        """Get a working Excel instance.
+
+        Default (ISOLATE_MODE=True): always spawn our own hidden Excel —
+        the user's Excel is never touched, so a crash here (heavy WSET,
+        Wind backend hiccup, RPC busy) can never corrupt their workbook
+        or interrupt their interactive work.
+
+        Opt-in (WIND_EXCEL_MCP_ISOLATE=0): attach to an existing Excel
+        if any, falling back to spawn. Faster (~2-3s shaved off first
+        call, no extra Excel.exe) but at the cost of safety.
+        """
+        if ISOLATE_MODE:
+            self.app = xw.App(visible=False, add_book=False)
+            self._we_spawned = True
+            logger.info("Spawned isolated hidden Excel (pid=%s); user's Excel is untouched", self.app.pid)
+            return
+
         existing = list(xw.apps)
         if existing:
             self.app = xw.apps.active
             self._we_spawned = False
-            logger.info("Attached to existing Excel (pid=%s)", self.app.pid)
+            logger.info("Attached to existing Excel (pid=%s) [ISOLATE off]", self.app.pid)
         else:
             self.app = xw.App(visible=False, add_book=False)
             self._we_spawned = True
@@ -418,3 +501,10 @@ def shutdown_session() -> None:
     inst = ExcelSession._instance
     if inst is not None:
         inst.shutdown()
+
+
+# Register cleanup on process exit so the scratch sheet is removed even
+# when the MCP server is killed by Claude Code disconnect, Ctrl+C, or
+# SIGTERM. atexit handlers run on normal exit + most signal-driven exits.
+import atexit
+atexit.register(shutdown_session)
