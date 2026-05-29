@@ -3,42 +3,38 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
-from ..core.formula import _q, evaluate_spill
-from ..core.excel_app import get_session
+from ..core.exceptions import BackendUnsupported
 from ..models.inputs import DynamicScreenInput, ScreenInput, SnapshotInput
 from .snapshot import handle_snapshot
-from .dataset import _looks_like_header_row, _safe
 
 
 def handle_screen(params: ScreenInput) -> list[dict]:
-    """WEQS — saved screening scheme.
+    """WEQS — saved screening scheme. NOT programmatically supported.
 
-    Schemes are bound to the running Wind account. We attempt; if no result,
-    return empty.
+    A saved scheme (e.g. ``=@WEQS("MACD 低位金叉")``) returns its full grid only
+    in the user's INTERACTIVE Excel, driven by Excel's own UI calc loop. We
+    cannot reproduce that via COM:
+
+      - single-cell ``=WEQS(name,"")`` returns only the anchor (1 row of N)
+      - forcing the full grid (FormulaArray over the region, or a
+        ``cols=N;rows=M`` size hint + ``CalculateFull``) reliably CRASHES the
+        host Excel with an RPC failure — verified twice live on 2026-05-29,
+        killing the user's running Wind-connected Excel both times.
+
+    WEQS is an interactive screener, not a fetch-and-fill UDF; it depends on the
+    UI calc loop and is hostile to programmatic CalculateFull. We therefore do
+    NOT drive it. Users should run their saved screen in the Wind terminal and
+    feed the resulting codes to wind_dynamic_screen / wind_get_snapshot.
     """
-    formula = f'=WEQS({_q(params.filter_name)},"")'
-    # Tight 20s cap: WEQS schemes are account-bound; an unknown filter_name
-    # hangs at 'Fetching...' indefinitely otherwise, poisoning the session.
-    block = evaluate_spill(
-        formula,
-        address="A1",
-        expected_rows=10_000,
-        expected_cols=10,
-        timeout_s=20.0,
-        session=get_session(),
+    raise BackendUnsupported(
+        "WEQS (saved screening schemes) cannot be driven programmatically via "
+        "the Excel COM bridge. A saved scheme spills its full result only in "
+        "interactive Excel; forcing it via CalculateFull crashes the host Excel "
+        "(verified twice, 2026-05-29). Run the saved screen manually in the Wind "
+        "terminal, then pass the matched codes to wind_dynamic_screen "
+        "(universe='codes:600030.SH,000001.SZ,...') or wind_get_snapshot.",
+        suggestion="wind_dynamic_screen",
     )
-    if not block:
-        return []
-    if _looks_like_header_row(block[0]):
-        headers = [str(h).strip() if h else f"col{i}" for i, h in enumerate(block[0])]
-        body = block[1:]
-    else:
-        headers = [f"col{i}" for i in range(len(block[0]))]
-        body = block
-    return [
-        {h: _safe(r[i] if i < len(r) else None) for i, h in enumerate(headers)}
-        for r in body if r
-    ]
 
 
 # ──────────────────────────────────────────────────────────────────────────────
