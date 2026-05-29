@@ -120,17 +120,50 @@ def handle_realtime(params: RealtimeInput) -> list[dict]:
                 write_cell(sht, addr, build_rtd_formula(code, rtd_field))
         sess.calculate_full()
 
-    # RTD subscriptions take ~0.5-1.5s to first tick.
-    time.sleep(1.5)
+    # RTD subscriptions take ~0.5-1.5s to first tick. Poll adaptively and
+    # return as soon as data has arrived, instead of a fixed 1.5s wait.
+    def _read_grid() -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for i, code in enumerate(codes):
+            row: dict[str, Any] = {"code": code}
+            for j, rtd_field in enumerate(needed_rtd_fields):
+                row[rtd_field] = _safe(sht.range((i + 1, j + 2)).value)
+            rows.append(row)
+        return rows
 
-    # Read the raw RTD values back, keyed by RTD field name
-    raw: list[dict[str, Any]] = []
-    for i, code in enumerate(codes):
-        row: dict[str, Any] = {"code": code}
-        for j, rtd_field in enumerate(needed_rtd_fields):
-            v = sht.range((i + 1, j + 2)).value
-            row[rtd_field] = _safe(v)
-        raw.append(row)
+    def _live(rows: list[dict[str, Any]]) -> bool:
+        # Subscription is live once every code has at least one non-zero numeric
+        # field (while subscribing, RTD cells read empty / 0).
+        return all(
+            any(isinstance(v, (int, float)) and v != 0
+                for k, v in r.items() if k != "code")
+            for r in rows
+        )
+
+    def _full(rows: list[dict[str, Any]]) -> bool:
+        # Every subscribed field has ticked (non-zero number) for every code.
+        return all(
+            all(isinstance(r.get(f), (int, float)) and r.get(f) != 0
+                for f in needed_rtd_fields)
+            for r in rows
+        )
+
+    raw = _read_grid()
+    if needed_rtd_fields:
+        hard_deadline = time.monotonic() + 3.0   # absolute ceiling
+        settle_deadline = None                   # grace window once live
+        while time.monotonic() < hard_deadline:
+            raw = _read_grid()
+            if _live(raw):
+                if _full(raw):
+                    break  # all fields in — return immediately
+                # Some field still lagging (e.g. PreClose for derived pct_chg);
+                # give it a short grace, then return with what's there.
+                if settle_deadline is None:
+                    settle_deadline = time.monotonic() + 0.5
+                elif time.monotonic() >= settle_deadline:
+                    break
+            time.sleep(0.1)
 
     # Project requested fields back, computing derived ones
     out: list[dict] = []
