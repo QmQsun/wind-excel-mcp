@@ -1,26 +1,39 @@
-"""wind_get_holders handler — top holders / institutional via WSET.
+"""wind_get_holders — top shareholders via per-rank UDFs.
 
-Wind has a WSET table family for ownership: 'TenHolders' (top-10 holders),
-'TenTradableHolders' (top-10 tradable), 'FundHolderList' (fund holdings),
-'InstitutionalHolder'. We map the simplified holder_type input to the
-appropriate WSET table.
+Wind Excel exposes shareholder data through per-stock UDFs with POSITIONAL
+arguments (date as a string is the 2nd positional, rank as 3rd):
+
+  =S_Holder_Top10Pct(code, "YYYYMMDD")              total top-10 pct (~49% for 600030.SH)
+  =S_Holder_Top10Quantity(code, "YYYYMMDD")          total top-10 shares
+  =S_Holder_Pct(code, "YYYYMMDD", rank)              pct of the N-th largest
+  =S_Holder_Name(code, "YYYYMMDD", rank)             name of the N-th largest
+  =S_Holder_Quantity(code, "YYYYMMDD", rank)         shares of the N-th largest
+  =S_Holder_ShareCategory(code, "YYYYMMDD", rank)    category (A/H/restricted)
+  =S_Holder_Num(code, "YYYYMMDD")                    total holder count
+
+`rptDate=` options-string form returns '##' (effectively malformed) — Wind's
+S_Holder_* family is positional, NOT options-keyed. Verified 2026-05-29.
 """
 from __future__ import annotations
 
+from datetime import date, timedelta
+from typing import Any
+
 from ..core.converter import ensure_wind_codes
 from ..core.excel_app import get_session
-from ..core.formula import build_wset_formula, evaluate_spill
+from ..core.formula import _q, evaluate_scalar
 from ..core.validators import validate_wind_codes
 from ..models.inputs import HoldersInput
-from .dataset import _looks_like_header_row, _safe, _to_iso
 
 
-HOLDER_TABLE_MAP = {
-    "top10_holder":          "TenHolders",
-    "top10_tradable_holder": "TenTradableHolders",
-    "fund_holder":           "FundHolderList",
-    "institutional":         "InstitutionalHolder",
-}
+def _most_recent_quarter_end() -> str:
+    today = date.today()
+    candidates = [
+        date(today.year, 3, 31), date(today.year, 6, 30),
+        date(today.year, 9, 30), date(today.year, 12, 31),
+        date(today.year - 1, 12, 31),
+    ]
+    return max(d for d in candidates if d < today).strftime("%Y%m%d")
 
 
 def _coerce_codes_list(codes: str | list[str]) -> list[str]:
@@ -30,74 +43,85 @@ def _coerce_codes_list(codes: str | list[str]) -> list[str]:
     return validate_wind_codes(raw)
 
 
-def _wset_call(table: str, options: str) -> list[dict]:
-    formula = build_wset_formula(table, options)
-    block = evaluate_spill(
-        formula,
-        address="A1",
-        expected_rows=2000,
-        expected_cols=20,
-        timeout_s=60.0,
-        session=get_session(),
-    )
-    if not block:
-        return []
-    if _looks_like_header_row(block[0]):
-        headers = [str(h).strip() if h else f"col{i}" for i, h in enumerate(block[0])]
-        body = block[1:]
-    else:
-        headers = [f"col{i}" for i in range(len(block[0]))]
-        body = block
-    out = []
-    for r in body:
-        if not r or all(v is None or v == "" for v in r):
-            continue
-        d = {}
-        for i, h in enumerate(headers):
-            v = r[i] if i < len(r) else None
-            if isinstance(h, str) and "date" in h.lower():
-                v = _to_iso(v)
-            else:
-                v = _safe(v)
-            d[h] = v
-        out.append(d)
-    return out
+def _safe(v: Any) -> Any:
+    if v is None:
+        return None
+    if isinstance(v, str) and v.strip() in ("", "##", "无数据"):
+        return None
+    return v
+
+
+def _extract_rpt_date(options: str | None) -> str:
+    """Pull rptDate=YYYYMMDD from options string; else default."""
+    if not options:
+        return _most_recent_quarter_end()
+    for kv in options.split(";"):
+        if "=" in kv:
+            k, _, v = kv.partition("=")
+            if k.strip().lower() in ("rptdate", "reportdate", "date"):
+                d = v.strip().replace("-", "")
+                if d:
+                    return d
+    return _most_recent_quarter_end()
 
 
 def handle_holders(params: HoldersInput) -> list[dict]:
-    from datetime import date, timedelta
-
-    table = HOLDER_TABLE_MAP.get(params.holder_type)
-    if not table:
-        raise ValueError(
-            f"Unknown holder_type {params.holder_type!r}. Valid: {list(HOLDER_TABLE_MAP)}"
+    if params.holder_type not in ("top10_holder", "top10_tradable_holder"):
+        from ..core.exceptions import BackendUnsupported
+        raise BackendUnsupported(
+            f"holder_type {params.holder_type!r} not yet wired to per-stock UDFs; "
+            f"only 'top10_holder' is implemented for the Wind Excel addin. "
+            f"For fund holdings, query the holding fund symbol's positions via WSS.",
+            suggestion="top10_holder",
         )
 
-    # Holder tables typically need an explicit rptDate (年报/季报 cutoff) or
-    # Wind returns '无法读取数据!'. Default to the most recent quarter-end if
-    # caller didn't specify.
-    def _most_recent_quarter_end() -> str:
-        today = date.today()
-        # Quarter ends: 3-31, 6-30, 9-30, 12-31
-        candidates = [
-            date(today.year, 3, 31), date(today.year, 6, 30),
-            date(today.year, 9, 30), date(today.year, 12, 31),
-            date(today.year - 1, 12, 31),
-        ]
-        # Use the latest one that's already past
-        past = [d for d in candidates if d < today]
-        return max(past).strftime("%Y%m%d")
-
     codes = _coerce_codes_list(params.codes)
+    rpt_date = _extract_rpt_date(params.options)
+    sess = get_session()
+
+    # Determine whether the user wants tradable-only variants
+    is_tradable = params.holder_type == "top10_tradable_holder"
+
     all_rows: list[dict] = []
     for code in codes:
-        opts = params.options or ""
-        if "windcode=" not in opts.lower():
-            opts = (opts + ";" if opts else "") + f"windcode={code}"
-        if "rptdate=" not in opts.lower():
-            opts += f";rptDate={_most_recent_quarter_end()}"
-        rows = _wset_call(table, opts)
-        for r in rows:
-            r.setdefault("source_code", code)
-        all_rows.extend(rows)
+        # Fetch top-10 shareholders individually (rank 1..10)
+        for rank in range(1, 11):
+            row: dict[str, Any] = {
+                "source_code": code,
+                "rpt_date": rpt_date,
+                "rank": rank,
+            }
+            try:
+                # Use Liq* (tradable) variants when requested
+                if is_tradable:
+                    name_fn = "S_Holder_LiqName"
+                    qty_fn = "S_Holder_LiqQuantity"
+                else:
+                    name_fn = "S_Holder_Name"
+                    qty_fn = "S_Holder_Quantity"
+
+                row["holder_name"] = _safe(evaluate_scalar(
+                    f'={name_fn}({_q(code)},{_q(rpt_date)},{rank})',
+                    address=f"A{rank}", timeout_s=10.0, session=sess,
+                ))
+                row["holding_shares"] = _safe(evaluate_scalar(
+                    f'={qty_fn}({_q(code)},{_q(rpt_date)},{rank})',
+                    address=f"B{rank}", timeout_s=10.0, session=sess,
+                ))
+                row["holding_ratio"] = _safe(evaluate_scalar(
+                    f'=S_Holder_Pct({_q(code)},{_q(rpt_date)},{rank})',
+                    address=f"C{rank}", timeout_s=10.0, session=sess,
+                ))
+                row["share_category"] = _safe(evaluate_scalar(
+                    f'=S_Holder_ShareCategory({_q(code)},{_q(rpt_date)},{rank})',
+                    address=f"D{rank}", timeout_s=10.0, session=sess,
+                ))
+            except Exception as e:
+                row["_error"] = str(e)
+
+            # Skip empty ranks (e.g. company has < 10 disclosed holders)
+            if row.get("holder_name") is None and row.get("holding_shares") is None:
+                continue
+            all_rows.append(row)
+
     return all_rows
