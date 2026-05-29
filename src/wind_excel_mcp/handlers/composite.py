@@ -30,12 +30,14 @@ def handle_company_profile(params: CompanyProfileInput) -> dict:
     codes = validate_wind_codes([raw])
     code = codes[0]
 
-    # 1) Cross-sectional snapshot
+    # 1) Cross-sectional snapshot — needs explicit tradeDate or Wind returns
+    # '无法读取数据!' for many fundamental fields under real-time mode.
+    today = datetime.now().date()
     snap = handle_snapshot(
         SnapshotInput(
             codes=code,
             fields=PROFILE_SNAP_FIELDS,
-            options="",
+            options=f"tradeDate={today.strftime('%Y%m%d')}",
             response_format=params.response_format,
         )
     )

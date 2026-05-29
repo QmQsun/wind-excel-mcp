@@ -1,6 +1,8 @@
 """wind_get_estimates handler — analyst estimates via WSS."""
 from __future__ import annotations
 
+from datetime import datetime
+
 from ..core.converter import ensure_wind_codes
 from ..core.excel_app import get_session
 from ..core.formula import build_wss_formula, evaluate_spill
@@ -16,7 +18,16 @@ def handle_estimates(params: EstimatesInput) -> list[dict]:
     codes = validate_wind_codes(raw)
     fields = list(params.metrics)
 
-    formula = build_wss_formula(codes, fields, params.options)
+    # est_* fields require year= and/or tradingDate= options or Wind returns
+    # '无法读取数据!'. Default to current fiscal year + most recent trade date
+    # if caller didn't specify.
+    opts = params.options or ""
+    if "year=" not in opts.lower():
+        opts = (opts + ";" if opts else "") + f"year={datetime.now().year}"
+    if "tradingdate=" not in opts.lower() and "tradedate=" not in opts.lower():
+        opts += f";tradingDate={datetime.now().strftime('%Y%m%d')}"
+
+    formula = build_wss_formula(codes, fields, opts)
     rows = evaluate_spill(
         formula,
         address="A1",
