@@ -254,11 +254,21 @@ class EstimatesInput(BaseModel):
     codes: str | list[str] = Field(..., description="Security codes.")
     metrics: list[str] = Field(
         default=[
-            "est_eps_fy1", "est_eps_fy2", "est_roe_fy1",
-            "wrating_avg", "wrating_targetprice_avg",
-            "est_eps_chg_1w", "est_eps_chg_1m", "est_eps_chg_3m",
+            # west_* (Wind Estimate System) — Excel field family. NOT 'est_*'.
+            # Per-field verification 2026-05-29 against account B:
+            #   ✅ west_eps_fy1 / fy2 / fy3, west_netprofit_fy1,
+            #      west_eps_chg_1w / 1m / 3m
+            #   ❌ west_roe_fy1 (excluded — Wind says '无法读取数据')
+            # wrating_* fields don't work via WSS; use direct UDF
+            # =s_wrating_avg(code,date,period) for those.
+            "west_eps_fy1", "west_eps_fy2", "west_eps_fy3",
+            "west_netprofit_fy1",
+            "west_eps_chg_1w", "west_eps_chg_1m", "west_eps_chg_3m",
         ],
-        description="Estimate fields.",
+        description=(
+            "Estimate field names. Wind Excel uses 'west_*' (WIND Estimate System), "
+            "NOT 'est_*' (which is WindPy-only)."
+        ),
     )
     options: str = Field(default="")
     response_format: ResponseFormat = Field(default=ResponseFormat.MARKDOWN)

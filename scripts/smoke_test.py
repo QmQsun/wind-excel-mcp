@@ -266,12 +266,11 @@ def main() -> int:
         )
     ), only)
 
-    # ── Analyst estimates (WSS with est_* fields) ───────────────────────
+    # ── Analyst estimates (WSS with west_* fields) ──────────────────────
     _run("estimates_csi300_top", lambda: handle_estimates(
         EstimatesInput(
             codes="600519.SH,000858.SZ,600036.SH",
-            metrics=["est_eps_fy1", "est_eps_fy2", "wrating_avg",
-                     "wrating_targetprice_avg"],
+            metrics=["west_eps_fy1", "west_eps_fy2", "west_netprofit_fy1"],
         )
     ), only)
 
@@ -301,10 +300,12 @@ def main() -> int:
         )
     ), only)
 
-    # ── Stock Connect: per-stock northbound hold ────────────────────────
+    # ── Stock Connect: per-stock SOUTHBOUND HK Connect hold ─────────────
+    # hks_share_HK gives HK-stock held by mainland investors (南向).
+    # Verified live: 0700.HK -> 167M shares.
     _run("stock_connect_perstock", lambda: handle_stock_connect(
         StockConnectInput(
-            codes="600030.SH,000858.SZ",
+            codes="0700.HK,9988.HK",
             options="tradeDate=20260522",
         )
     ), only)

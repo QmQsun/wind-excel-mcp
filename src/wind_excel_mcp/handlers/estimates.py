@@ -35,14 +35,30 @@ def handle_estimates(params: EstimatesInput) -> list[dict]:
     codes = validate_wind_codes(raw)
     fields = list(params.metrics)
 
-    # Default to current fiscal year + most recent trading day.
+    # Live probe findings (2026-05-29):
+    #   - west_* fields work via WSS dispatcher with tradeDate=, but BREAK if
+    #     year= is added to options
+    #   - wrating_* fields do NOT work via WSS at all — only via direct UDF
+    #     (=s_wrating_avg(code, date, period))
+    # So we only default tradeDate; if caller passes wrating_* fields here,
+    # they'll get '无法读取数据!' and should switch to a per-stock direct
+    # UDF call (todo: add separate ratings handler).
     opts = params.options or ""
-    if "year=" not in opts.lower():
-        opts = (opts + ";" if opts else "") + f"year={datetime.now().year}"
     if "tradingdate=" not in opts.lower() and "tradedate=" not in opts.lower():
-        opts += f";tradeDate={_last_trading_day_iso()}"
+        opts = (opts + ";" if opts else "") + f"tradeDate={_last_trading_day_iso()}"
 
-    formula = build_wss_formula(codes, fields, opts)
+    # Filter out wrating_* fields — they fail WSS; warn caller.
+    west_fields = [f for f in fields if not f.lower().startswith("wrating")]
+    if not west_fields:
+        raise FormulaError(
+            "=WSS(...)",
+            "All requested fields are wrating_* which don't work via WSS dispatcher. "
+            "Pass west_* fields instead, or call =s_wrating_avg(code, date, period) directly."
+        )
+
+    formula = build_wss_formula(codes, west_fields, opts)
+    # Update local var so the merge step below uses the filtered set
+    fields = west_fields
     rows = evaluate_spill(
         formula,
         address="A1",
