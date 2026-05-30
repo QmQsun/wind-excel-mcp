@@ -22,6 +22,8 @@ from __future__ import annotations
 
 import logging
 import os
+import subprocess
+import tempfile
 import threading
 import time
 from contextlib import contextmanager
@@ -35,6 +37,54 @@ from .exceptions import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+# Tracks the PID of the hidden Excel WE spawned in isolate mode, so a later
+# server instance can reap it if this one is Force-killed / crashes (which
+# skips atexit and would otherwise orphan the hidden Excel).
+_ORPHAN_PID_FILE = os.path.join(tempfile.gettempdir(), "wind_excel_mcp_spawned_excel.pid")
+
+
+def _reap_prior_orphan() -> None:
+    """Kill the hidden Excel a PRIOR server instance spawned but never cleaned
+    up (Force-kill / crash skips atexit). We only ever record our own
+    isolate-spawned ``visible=False`` Excel PID, so the recorded process is by
+    construction a headless Excel we own. Before killing we verify it's still
+    alive, named EXCEL, and has NO visible main window — so a recycled PID or
+    the user's interactive (windowed) Excel is never touched.
+    """
+    try:
+        with open(_ORPHAN_PID_FILE) as f:
+            pid = int(f.read().strip())
+    except Exception:
+        return
+    try:
+        ps = (
+            f"$p=Get-Process -Id {pid} -ErrorAction SilentlyContinue;"
+            f"if($p -and $p.Name -eq 'EXCEL' -and $p.MainWindowHandle -eq 0)"
+            f"{{Stop-Process -Id {pid} -Force}}"
+        )
+        subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps],
+            capture_output=True, timeout=15,
+        )
+        logger.info("Reaped prior orphan Excel pid=%s (if still headless)", pid)
+    except Exception as e:
+        logger.debug("Orphan reap skipped: %s", e)
+    finally:
+        try:
+            os.remove(_ORPHAN_PID_FILE)
+        except Exception:
+            pass
+
+
+def _record_spawned_excel(pid: int) -> None:
+    """Persist the PID of the hidden Excel we just spawned, for later reaping."""
+    try:
+        with open(_ORPHAN_PID_FILE, "w") as f:
+            f.write(str(pid))
+    except Exception as e:
+        logger.debug("Could not record spawned Excel pid: %s", e)
 
 
 # Default WindFunc.xla path on this user's machine; can be overridden by env.
@@ -271,8 +321,10 @@ class ExcelSession:
         call, no extra Excel.exe) but at the cost of safety.
         """
         if ISOLATE_MODE:
+            _reap_prior_orphan()  # clean up a prior instance's orphaned Excel
             self.app = xw.App(visible=False, add_book=False)
             self._we_spawned = True
+            _record_spawned_excel(self.app.pid)
             logger.info("Spawned isolated hidden Excel (pid=%s); user's Excel is untouched", self.app.pid)
             return
 
