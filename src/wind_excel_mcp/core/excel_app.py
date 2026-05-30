@@ -42,7 +42,20 @@ logger = logging.getLogger(__name__)
 # Tracks the PID of the hidden Excel WE spawned in isolate mode, so a later
 # server instance can reap it if this one is Force-killed / crashes (which
 # skips atexit and would otherwise orphan the hidden Excel).
-_ORPHAN_PID_FILE = os.path.join(tempfile.gettempdir(), "wind_excel_mcp_spawned_excel.pid")
+#
+# The file is keyed by SERVER ROLE (http:<port> vs stdio) so the always-on
+# http instance and a host-spawned stdio instance never read each other's
+# record — otherwise one could reap the OTHER's live Excel on startup.
+def _orphan_pid_file() -> str:
+    import sys
+    role = "stdio"
+    if "--http" in sys.argv or "--sse" in sys.argv:
+        port = "8080"
+        for a in sys.argv:
+            if a.startswith("--port="):
+                port = a.split("=", 1)[1]
+        role = f"http_{port}"
+    return os.path.join(tempfile.gettempdir(), f"wind_excel_mcp_excel_{role}.pid")
 
 
 def _reap_prior_orphan() -> None:
@@ -53,8 +66,9 @@ def _reap_prior_orphan() -> None:
     alive, named EXCEL, and has NO visible main window — so a recycled PID or
     the user's interactive (windowed) Excel is never touched.
     """
+    pid_file = _orphan_pid_file()
     try:
-        with open(_ORPHAN_PID_FILE) as f:
+        with open(pid_file) as f:
             pid = int(f.read().strip())
     except Exception:
         return
@@ -73,7 +87,7 @@ def _reap_prior_orphan() -> None:
         logger.debug("Orphan reap skipped: %s", e)
     finally:
         try:
-            os.remove(_ORPHAN_PID_FILE)
+            os.remove(pid_file)
         except Exception:
             pass
 
@@ -81,7 +95,7 @@ def _reap_prior_orphan() -> None:
 def _record_spawned_excel(pid: int) -> None:
     """Persist the PID of the hidden Excel we just spawned, for later reaping."""
     try:
-        with open(_ORPHAN_PID_FILE, "w") as f:
+        with open(_orphan_pid_file(), "w") as f:
             f.write(str(pid))
     except Exception as e:
         logger.debug("Could not record spawned Excel pid: %s", e)
