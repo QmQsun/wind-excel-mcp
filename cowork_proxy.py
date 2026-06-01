@@ -8,12 +8,17 @@ stdio to Desktop and FORWARDS every call to the always-on http instance
 working Excel. Net effect: Cowork shares the ONE CC Excel instance — RTD works
 and no second hidden Excel is spawned.
 
+The Cowork (claude-ai) client sometimes serialises the single `params` argument
+as a JSON STRING instead of an object; its client-side schema check then rejects
+it ("... is not of type 'object'"). To tolerate that we (a) advertise `params`
+as object-OR-string in the forwarded schema, and (b) json.loads a string params
+before forwarding. Output schema is dropped (we pass text content only).
+
 Configured in claude_desktop_config.json as:
   "wind-excel-mcp": { "command": "<python>", "args": ["<this file>"] }
 """
 import asyncio
 import json
-import sys
 
 from mcp.server.lowlevel import Server
 from mcp.server.stdio import stdio_server
@@ -21,6 +26,21 @@ from mcp.client.streamable_http import streamablehttp_client
 from mcp.client.session import ClientSession
 
 UPSTREAM_URL = "http://127.0.0.1:8082/mcp"
+
+
+def _relax_schema(input_schema: dict | None) -> dict | None:
+    """Allow `params` to be an object OR a JSON string, keeping field hints."""
+    if not input_schema:
+        return input_schema
+    sch = dict(input_schema)
+    props = dict(sch.get("properties", {}))
+    if "params" in props:
+        props["params"] = {
+            "anyOf": [props["params"], {"type": "string"}],
+            "description": "Params object (a JSON-encoded string is also accepted).",
+        }
+        sch["properties"] = props
+    return sch
 
 
 async def main() -> None:
@@ -32,25 +52,27 @@ async def main() -> None:
 
             @server.list_tools()
             async def list_tools():
-                # Drop outputSchema on forwarded tools: we pass through only the
-                # text content blocks (not structuredContent), so advertising an
-                # outputSchema downstream would fail output validation.
                 tools = (await upstream.list_tools()).tools
-                return [t.model_copy(update={"outputSchema": None}) for t in tools]
+                # Drop outputSchema (we forward text content only) and relax the
+                # params schema so a stringified params isn't rejected client-side.
+                return [
+                    t.model_copy(update={
+                        "outputSchema": None,
+                        "inputSchema": _relax_schema(t.inputSchema),
+                    })
+                    for t in tools
+                ]
 
             @server.call_tool(validate_input=False)
             async def call_tool(name, arguments):
-                # Some clients (seen from Claude Desktop) serialize the nested
-                # `params` object as a JSON STRING. FastMCP coerces it; the
-                # low-level server would reject it ("is not of type object").
-                # validate_input=False skips the strict pre-check; here we
-                # coerce a string params back to an object before forwarding.
-                if isinstance(arguments, dict) and isinstance(arguments.get("params"), str):
+                args = dict(arguments or {})
+                p = args.get("params")
+                if isinstance(p, str):
                     try:
-                        arguments = {**arguments, "params": json.loads(arguments["params"])}
-                    except (ValueError, TypeError):
+                        args["params"] = json.loads(p)
+                    except Exception:
                         pass
-                result = await upstream.call_tool(name, arguments)
+                result = await upstream.call_tool(name, args)
                 return result.content  # forward content blocks verbatim
 
             @server.list_prompts()
