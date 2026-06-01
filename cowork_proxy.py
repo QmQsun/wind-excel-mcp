@@ -12,6 +12,7 @@ Configured in claude_desktop_config.json as:
   "wind-excel-mcp": { "command": "<python>", "args": ["<this file>"] }
 """
 import asyncio
+import json
 import sys
 
 from mcp.server.lowlevel import Server
@@ -37,8 +38,18 @@ async def main() -> None:
                 tools = (await upstream.list_tools()).tools
                 return [t.model_copy(update={"outputSchema": None}) for t in tools]
 
-            @server.call_tool()
+            @server.call_tool(validate_input=False)
             async def call_tool(name, arguments):
+                # Some clients (seen from Claude Desktop) serialize the nested
+                # `params` object as a JSON STRING. FastMCP coerces it; the
+                # low-level server would reject it ("is not of type object").
+                # validate_input=False skips the strict pre-check; here we
+                # coerce a string params back to an object before forwarding.
+                if isinstance(arguments, dict) and isinstance(arguments.get("params"), str):
+                    try:
+                        arguments = {**arguments, "params": json.loads(arguments["params"])}
+                    except (ValueError, TypeError):
+                        pass
                 result = await upstream.call_tool(name, arguments)
                 return result.content  # forward content blocks verbatim
 
