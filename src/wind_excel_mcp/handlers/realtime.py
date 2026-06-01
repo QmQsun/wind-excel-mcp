@@ -25,7 +25,7 @@ from typing import Any
 from ..core.converter import ensure_wind_codes
 from ..core.excel_app import get_session
 from ..core.field_expander import expand_fields
-from ..core.formula import build_rtd_formula, write_cell
+from ..core.formula import build_rtd_formula, write_cell, _serialized
 from ..core.validators import validate_wind_codes
 from ..models.inputs import RealtimeInput
 
@@ -86,6 +86,7 @@ def _safe(v: Any) -> Any:
     return v
 
 
+@_serialized
 def handle_realtime(params: RealtimeInput) -> list[dict]:
     codes = _coerce_codes_list(params.codes)
     in_fields = expand_fields(params.fields)

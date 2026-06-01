@@ -39,6 +39,15 @@ from .exceptions import (
 logger = logging.getLogger(__name__)
 
 
+# Global serialization lock for the WHOLE "clear scratch -> write formula ->
+# calculate -> read result" sequence. Excel + one scratch sheet can only do one
+# such sequence reliably at a time; concurrent tool calls (e.g. a client firing
+# several wind_* tools in parallel) would otherwise clobber each other's scratch
+# cells and read back 0 / empty. Sync handlers run in FastMCP's thread pool, so
+# a threading.RLock serializes them. RLock: a handler may nest evaluate_* calls.
+EXCEL_CALL_LOCK = threading.RLock()
+
+
 # Tracks the PID of the hidden Excel WE spawned in isolate mode, so a later
 # server instance can reap it if this one is Force-killed / crashes (which
 # skips atexit and would otherwise orphan the hidden Excel).

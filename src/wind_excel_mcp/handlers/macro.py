@@ -27,7 +27,7 @@ from typing import Any
 
 from ..core.edb_codec import encode_edb_comment
 from ..core.excel_app import get_session
-from ..core.formula import evaluate_edb_spill
+from ..core.formula import evaluate_edb_spill, _serialized
 from ..core.validators import validate_edb_codes, validate_date_range
 from ..models.inputs import MacroInput
 
@@ -65,6 +65,7 @@ def _per_code_arg(value, n: int, default=None):
     return [value] * n
 
 
+@_serialized
 def handle_macro(params: MacroInput) -> list[dict]:
     # ── normalize inputs ──────────────────────────────────────────────
     codes = validate_edb_codes(params.codes)

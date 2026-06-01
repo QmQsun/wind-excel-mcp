@@ -11,6 +11,7 @@ are exposed too for handlers that need fine control.
 """
 from __future__ import annotations
 
+import functools
 import logging
 import re
 import time
@@ -18,10 +19,20 @@ from typing import Any, Optional
 
 import xlwings as xw
 
-from .excel_app import ExcelSession, get_session
+from .excel_app import ExcelSession, get_session, EXCEL_CALL_LOCK
 from .exceptions import FormulaError, FormulaTimeout
 
 logger = logging.getLogger(__name__)
+
+
+def _serialized(fn):
+    """Hold the global EXCEL_CALL_LOCK for the whole clear->write->calc->read
+    sequence, so concurrent tool calls don't clobber each other's scratch."""
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with EXCEL_CALL_LOCK:
+            return fn(*args, **kwargs)
+    return wrapper
 
 
 # Excel error-cell texts (.api.Text returns these strings; .value returns None)
@@ -216,6 +227,7 @@ def read_cell(cell: xw.Range) -> Any:
 # ──────────────────────────────────────────────────────────────────────────────
 
 
+@_serialized
 def evaluate_scalar(
     formula: str,
     *,
@@ -243,6 +255,7 @@ def evaluate_scalar(
     return read_cell(cell)
 
 
+@_serialized
 def evaluate_batch(
     formulas: dict[str, str],
     *,
@@ -292,6 +305,7 @@ def evaluate_batch(
     return {addr: read_cell(cell) for addr, cell in cells.items()}
 
 
+@_serialized
 def evaluate_spill(
     formula: str,
     *,
@@ -320,6 +334,7 @@ def evaluate_spill(
     )
 
 
+@_serialized
 def evaluate_edb_spill(
     comment_blob: str,
     *,
