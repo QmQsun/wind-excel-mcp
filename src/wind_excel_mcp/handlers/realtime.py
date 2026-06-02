@@ -59,6 +59,29 @@ DERIVED_DEPS: dict[str, tuple[str, ...]] = {
 }
 
 
+# Accept natural field names (clients/models often pass `last`, `LastPrice`,
+# `close`, `high`, … instead of the `rt_*` mnemonics) → canonical rt_* key.
+_FIELD_ALIASES: dict[str, str] = {
+    "last": "rt_last", "lastprice": "rt_last", "price": "rt_last", "close": "rt_last",
+    "open": "rt_open", "high": "rt_high", "low": "rt_low",
+    "preclose": "rt_preclose", "pre_close": "rt_preclose", "prevclose": "rt_preclose",
+    "chg": "rt_chg", "change": "rt_chg",
+    "vol": "rt_vol", "volume": "rt_vol",
+    "amt": "rt_amt", "amount": "rt_amt",
+    "pct_chg": "rt_pct_chg", "pctchg": "rt_pct_chg", "pctchange": "rt_pct_chg",
+    "changeratio": "rt_pct_chg", "change_pct": "rt_pct_chg", "pchg": "rt_pct_chg",
+}
+
+
+def _canon_field(f: str) -> str:
+    """Map an input field name to the canonical rt_* key (alias-tolerant).
+    Unknown names pass through unchanged (still resolve to None as before)."""
+    k = f.strip().lower()
+    if k in RTD_FIELD_MAP:
+        return k
+    return _FIELD_ALIASES.get(k, f)
+
+
 def _coerce_codes_list(codes: str | list[str]) -> list[str]:
     raw = ensure_wind_codes(codes)
     if isinstance(raw, str):
@@ -90,20 +113,22 @@ def _safe(v: Any) -> Any:
 def handle_realtime(params: RealtimeInput) -> list[dict]:
     codes = _coerce_codes_list(params.codes)
     in_fields = expand_fields(params.fields)
+    canon = {f: _canon_field(f) for f in in_fields}  # original name -> rt_* key
 
     # Resolve which RTD topics we actually need to subscribe to.
     # For derived fields, include all dependencies in the subscription set.
     needed_rtd_fields: list[str] = []  # in order, deduped
     seen: set[str] = set()
     for f in in_fields:
-        if f in DERIVED_DEPS:
-            for dep in DERIVED_DEPS[f]:
+        cf = canon[f]
+        if cf in DERIVED_DEPS:
+            for dep in DERIVED_DEPS[cf]:
                 tgt = RTD_FIELD_MAP.get(dep)
                 if tgt and tgt not in seen:
                     seen.add(tgt)
                     needed_rtd_fields.append(tgt)
         else:
-            tgt = RTD_FIELD_MAP.get(f, f)  # unknown → pass through, user gets None
+            tgt = RTD_FIELD_MAP.get(cf, cf)  # unknown → pass through, user gets None
             if tgt and tgt not in seen:
                 seen.add(tgt)
                 needed_rtd_fields.append(tgt)
@@ -172,7 +197,8 @@ def handle_realtime(params: RealtimeInput) -> list[dict]:
         rr = raw[i]
         row: dict[str, Any] = {"code": code}
         for f in in_fields:
-            if f == "rt_pct_chg":
+            cf = canon[f]
+            if cf == "rt_pct_chg":
                 last = rr.get("LastPrice")
                 prev = rr.get("PreClose")
                 if isinstance(last, (int, float)) and isinstance(prev, (int, float)) and prev:
@@ -180,9 +206,9 @@ def handle_realtime(params: RealtimeInput) -> list[dict]:
                 else:
                     row[f] = None
             else:
-                tgt = RTD_FIELD_MAP.get(f)
+                tgt = RTD_FIELD_MAP.get(cf)
                 if tgt is None:
-                    # Unsupported on this RTD tier
+                    # Unsupported on this RTD tier / unknown field
                     row[f] = None
                 else:
                     row[f] = rr.get(tgt)
