@@ -13,6 +13,7 @@ Output schema (matches wind-mcp's WindPy parser for golden parity):
 from __future__ import annotations
 
 import math
+from datetime import datetime, timedelta
 from typing import Any
 
 from ..core.converter import ensure_wind_codes
@@ -21,6 +22,19 @@ from ..core.field_expander import expand_fields
 from ..core.formula import build_wss_formula, evaluate_spill
 from ..core.validators import validate_wind_codes
 from ..models.inputs import SnapshotInput
+
+
+def _default_trade_date() -> str:
+    """Last COMPLETED trading day as YYYYMMDD (yesterday, skipping weekends).
+
+    Today is avoided on purpose: an in-progress / not-yet-settled session makes
+    WSS multi-field return only the first field. A completed day has full data.
+    Holidays aren't accounted for (rare); pass an explicit tradeDate to override.
+    """
+    d = datetime.now().date() - timedelta(days=1)
+    while d.weekday() >= 5:  # 5=Sat, 6=Sun
+        d -= timedelta(days=1)
+    return d.strftime("%Y%m%d")
 
 
 def _coerce_codes_list(codes: str | list[str]) -> list[str]:
@@ -52,7 +66,14 @@ def handle_snapshot(params: SnapshotInput) -> list[dict]:
     codes = _coerce_codes_list(params.codes)
     fields = expand_fields(params.fields)
 
-    formula = build_wss_formula(codes, fields, params.options)
+    # WSS multi-field only populates ALL fields when a tradeDate is given;
+    # without one Wind fills just the first field (+ a stray dup). Default to
+    # the most recent trading day if the caller didn't specify one.
+    opts = params.options or ""
+    if "tradedate=" not in opts.lower() and "tradingdate=" not in opts.lower():
+        opts = (opts + ";" if opts else "") + f"tradeDate={_default_trade_date()}"
+
+    formula = build_wss_formula(codes, fields, opts)
     sess = get_session()
 
     # Anchor at a deep cell — A1 routinely shares calc-chain context with
