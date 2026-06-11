@@ -29,6 +29,7 @@ dependencies = [
     "pydantic>=2.0.0",
     "xlwings>=0.30",
     "pywin32>=305",
+    "tzdata>=2024.1",  # zoneinfo data on Windows (exchange-tz trade dates)
 ]
 
 [project.urls]
