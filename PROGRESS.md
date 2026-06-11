@@ -356,3 +356,36 @@ User authorized full overnight execution. Goal: ship a working MCP, document, co
 ## Next session continues from here
 
 Read `OVERNIGHT_REPORT.md` for the deliverable summary, then `START_HERE.md` for open issues. The encoder + WSD/EDB/RTD paths are gold; WSS/WSET/TDAYS need session-warmup investigation before declaring shippable.
+
+## 2026-06-12 — WSD multi-code column shift + joined-options fix
+
+Two WSD bugs root-caused via live probes (isolated stdio-role Excel; the http
+server's instance untouched):
+
+1. **Multi-code single-field spill has NO date column** — Excel WSD returns
+   N_dates × N_codes values only (input order), unlike WindPy which prepends
+   dates. The old parser mapped col 0 → date, so every column shifted (date =
+   first code's values, last code = all-None). Fix: `handle_historical` pulls a
+   date spine from a second single-code call (same fields/range/options) and
+   zips. Safe because Excel WSD aligns EVERY code to the same default trading
+   calendar (non-trading days ffilled) — verified by swapping code order over a
+   holiday-spanning range (A-first vs HK-first both return the identical 7-row
+   calendar). Alignment is validated (row count + first-code column vs spine)
+   and raises instead of returning shifted data.
+2. **`";"`-joined options string is silently ignored in its entirety** — WSD
+   options are a ParamArray (same as WSET): `"Period=W;PriceAdj=F"` as one
+   string returned daily unadjusted data; as separate args both took effect.
+   This was the real cause of "Period=W ignored" (a lone `Period=W` worked).
+   Fix: `build_wsd_formula` splits the joined string into per-pair args.
+
+Verified vs WindPy goldens (exact cell match): `wsd_multi_single_field` (34×4,
+previously column-shifted), `wsd_weekly_period` (8×3, options
+`PriceAdj=B;Period=W`, previously came back daily/raw), `wsd_a_cs_back`
+(single-code regression, unchanged). Multi-code + `Period=W;PriceAdj=F`
+sanity: 8 weekly adjusted rows. Cost note: multi-code calls now make 2 Excel
+round-trips (values + spine).
+
+⚠ The always-on http server (8082) keeps running the OLD code until restarted.
+Restart caveat: cowork_proxy holds a single upstream session (AUDIT_2026-06-12
+№18) — an 8082 restart invalidates Cowork's proxy until the Desktop app
+restarts. Time the restart accordingly.

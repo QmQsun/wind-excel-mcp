@@ -412,10 +412,23 @@ def build_wsd_formula(
     end: str = "",
     options: str = "",
 ) -> str:
-    """`=WSD(codes, fields, begin, end, options)`."""
+    """`=WSD(codes, fields, begin, end, opt1, opt2, …)`.
+
+    Options are a ParamArray (same as WSET): each `key=value` pair must be its
+    own positional arg. A single `";"`-joined string ("Period=W;PriceAdj=F")
+    is silently IGNORED in its entirety by WDF.dll — verified 2026-06-12:
+    the joined form returned daily unadjusted data, the split form returned
+    weekly adjusted. We split the legacy joined string here.
+    """
     c = ",".join(codes) if isinstance(codes, list) else codes
     f = ",".join(fields) if isinstance(fields, list) else fields
-    return f'=WSD({_q(c)},{_q(f)},{_q(begin)},{_q(end)},{_q(options)})'
+    args = [_q(c), _q(f), _q(begin), _q(end)]
+    opts = [p.strip() for p in (options or "").split(";") if p.strip()]
+    if opts:
+        args.extend(_q(p) for p in opts)
+    else:
+        args.append(_q(""))
+    return "=WSD(" + ",".join(args) + ")"
 
 
 def build_wss_formula(

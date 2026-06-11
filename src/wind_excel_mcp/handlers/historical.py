@@ -1,11 +1,16 @@
 """wind_get_historical (WSD) handler — Excel formula path.
 
-Wind Excel `=WSD(codes, fields, begin, end, options)` returns a spill array:
+Wind Excel `=WSD(codes, fields, begin, end, options…)` returns a spill array:
 
   - Multi-field single-code:   N_dates × (1 + N_fields)
         col 0 = date, cols 1..N = fields in input order
-  - Single-field multi-code:   N_dates × (1 + N_codes)
-        col 0 = date, cols 1..N = codes in input order
+  - Single-field multi-code:   N_dates × N_codes — VALUES ONLY, NO date column
+        (Excel quirk, differs from WindPy; verified 2026-06-12). Cols in input
+        order. All codes are aligned to the same default trading calendar
+        (non-trading days ffilled), regardless of exchange — so a single-code
+        call over the same range/options yields the exact same row count. We
+        pull the date spine from a second call on codes[0] and validate that
+        its value column matches the multi-code spill's first column.
   - Multi-field multi-code:    NOT SUPPORTED by Wind WSD — caller must split.
 
 Output schema (matches wind-mcp's WindPy parser for golden parity):
@@ -72,20 +77,79 @@ def handle_historical(params: HistoricalInput) -> list[dict]:
     if not rows:
         return []
 
-    # Determine column headers: if multi-code → codes, else fields
-    headers = codes if len(codes) > 1 else fields
+    if len(codes) > 1:
+        return _assemble_multi_code(rows, codes, fields, params, sess)
 
     out: list[dict] = []
     for r in rows:
         if not r or r[0] is None:
             continue
-        # r[0] = date; r[1..] = values aligned to headers
+        # r[0] = date; r[1..] = values aligned to fields
         d: dict[str, Any] = {"date": _to_iso(r[0])}
-        for i, h in enumerate(headers):
+        for i, h in enumerate(fields):
             val = r[i + 1] if i + 1 < len(r) else None
             d[h] = _safe_num(val)
         out.append(d)
     return out
+
+
+def _assemble_multi_code(
+    rows: list[list[Any]],
+    codes: list[str],
+    fields: list[str],
+    params: HistoricalInput,
+    sess: Any,
+) -> list[dict]:
+    """Zip the dateless multi-code value spill with a single-code date spine.
+
+    The spine call reuses the same fields/range/options, so Period/PriceAdj
+    keep the row calendars identical. Misalignment (row-count mismatch or the
+    first code's column disagreeing with the spine's values) raises instead
+    of returning silently shifted data.
+    """
+    spine_formula = build_wsd_formula(
+        codes[0], fields, params.begin_date, params.end_date, params.options
+    )
+    spine = evaluate_spill(
+        spine_formula,
+        address="A1",
+        expected_rows=8000,
+        expected_cols=3,
+        timeout_s=60.0,
+        session=sess,
+    )
+    spine = [r for r in spine if r and r[0] is not None]
+
+    if len(spine) != len(rows):
+        raise ValueError(
+            f"WSD multi-code alignment failed: value spill has {len(rows)} rows "
+            f"but date spine ({codes[0]}) has {len(spine)}. Split into per-code "
+            "wind_get_historical calls."
+        )
+    for i, (s, v) in enumerate(zip(spine, rows)):
+        if not _values_match(s[1] if len(s) > 1 else None, v[0] if v else None):
+            raise ValueError(
+                f"WSD multi-code alignment failed: row {i + 1} first-code value "
+                f"{v[0]!r} != spine value {s[1]!r} ({codes[0]}). Split into "
+                "per-code wind_get_historical calls."
+            )
+
+    out: list[dict] = []
+    for s, v in zip(spine, rows):
+        d: dict[str, Any] = {"date": _to_iso(s[0])}
+        for j, code in enumerate(codes):
+            d[code] = _safe_num(v[j] if j < len(v) else None)
+        out.append(d)
+    return out
+
+
+def _values_match(a: Any, b: Any) -> bool:
+    if a is None and b is None:
+        return True
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        import math
+        return math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-12)
+    return a == b
 
 
 def _safe_num(v: Any) -> Any:
