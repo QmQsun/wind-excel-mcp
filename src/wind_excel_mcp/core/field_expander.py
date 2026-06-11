@@ -28,6 +28,8 @@ def expand_fields(fields: str | list[str]) -> list[str]:
     expanded = []
     for item in raw_list:
         item_stripped = item.strip()
+        if not item_stripped:
+            continue  # 'close,,pe' / trailing comma — don't inject "" into formulas
         upper = item_stripped.upper()
 
         if upper == "SCREENING_FULL":

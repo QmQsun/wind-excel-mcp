@@ -17,6 +17,7 @@ from __future__ import annotations
 from datetime import date, datetime
 from typing import Any
 
+from ..core.exceptions import FormulaError
 from ..core.excel_app import get_session
 from ..core.formula import (
     build_tdays_formula,
@@ -87,4 +88,6 @@ def handle_days_count(params: DaysCountInput) -> int:
     try:
         return int(val)
     except (TypeError, ValueError):
-        return 0
+        # Anomalous text that slipped past _classify_cell_text — surfacing it
+        # beats silently reporting "0 trading days" into downstream date math.
+        raise FormulaError(formula, f"TDAYSCOUNT returned non-numeric {val!r}")

@@ -140,26 +140,38 @@ QUERIES = [
 ]
 
 
-def save_result(qid: str, result) -> tuple[str, list]:
-    """Save result to disk; return (shape_description, shape_list)."""
+def save_result(qid: str, result) -> tuple[str, list, list | None]:
+    """Save result to disk; return (shape_description, shape_list, columns).
+
+    Stale variants from a previous capture are deleted first — otherwise a
+    query that used to return rows but now returns []/scalar leaves its old
+    parquet next to the fresh json, and the manifest / regression runner
+    would diff against outdated golden rows. Columns come from the
+    in-memory DataFrame, never from a file on disk.
+    """
+    for ext in (".parquet", ".csv", ".json"):
+        try:
+            (GOLDEN / f"{qid}{ext}").unlink()
+        except FileNotFoundError:
+            pass
     if isinstance(result, list) and result and isinstance(result[0], dict):
         df = pd.DataFrame(result)
         df.to_parquet(GOLDEN / f"{qid}.parquet", index=False)
         df.to_csv(GOLDEN / f"{qid}.csv", index=False, encoding="utf-8-sig")
-        return f"DataFrame {df.shape}", list(df.shape)
+        return f"DataFrame {df.shape}", list(df.shape), list(df.columns)
     elif isinstance(result, list):
         (GOLDEN / f"{qid}.json").write_text(
             json.dumps(result, default=str, indent=2, ensure_ascii=False),
             encoding="utf-8",
         )
-        return f"list[{len(result)}]", [len(result)]
+        return f"list[{len(result)}]", [len(result)], None
     else:
         (GOLDEN / f"{qid}.json").write_text(
             json.dumps({"value": result}, default=str, indent=2,
                        ensure_ascii=False),
             encoding="utf-8",
         )
-        return "scalar", [1]
+        return "scalar", [1], None
 
 
 def main():
@@ -190,12 +202,10 @@ def main():
         }
         try:
             result = handler(input_cls(**kwargs))
-            shape_desc, shape = save_result(qid, result)
+            shape_desc, shape, columns = save_result(qid, result)
             rec["status"] = "ok"
             rec["shape"] = shape
-            if (GOLDEN / f"{qid}.parquet").exists():
-                rec["columns"] = list(pd.read_parquet(
-                    GOLDEN / f"{qid}.parquet").columns)
+            rec["columns"] = columns
             ok += 1
             print(f"OK  {shape_desc}")
         except Exception as e:

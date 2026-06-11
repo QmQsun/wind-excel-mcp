@@ -39,9 +39,12 @@ def scan_workbook(app, src, fout):
                 formulas = ur.formula
             except Exception:
                 formulas = None
-            if isinstance(formulas, list):
+            # win32com marshals a multi-cell range as a TUPLE of tuples
+            # (never lists) — a list-only check made every multi-cell sheet
+            # report 0 formulas while the script still exited 0.
+            if isinstance(formulas, (list, tuple)):
                 for r in range(len(formulas)):
-                    row = formulas[r] if isinstance(formulas[r], list) else [formulas[r]]
+                    row = formulas[r] if isinstance(formulas[r], (list, tuple)) else [formulas[r]]
                     for c, f in enumerate(row):
                         if isinstance(f, str) and f.startswith('='):
                             addr = xw.utils.col_name(c + ur.column) + str(r + ur.row)

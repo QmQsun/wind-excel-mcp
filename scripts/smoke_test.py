@@ -78,7 +78,12 @@ def _summarize(rows) -> None:
     print(f"  unknown type: {type(rows).__name__}")
 
 
-def _run(name: str, fn, only: set[str] | None) -> None:
+# Names of handlers that failed UNEXPECTEDLY (drives the exit code — a smoke
+# run where handlers break must not exit 0).
+_FAILED: list[str] = []
+
+
+def _run(name: str, fn, only: set[str] | None, expect_error: bool = False) -> None:
     if only and name not in only:
         return
     _section(name)
@@ -93,6 +98,9 @@ def _run(name: str, fn, only: set[str] | None) -> None:
         print(f"  ❌ {type(e).__name__} ({dt:.1f}s): {e}")
         if os.environ.get("SMOKE_VERBOSE"):
             traceback.print_exc()
+        from wind_excel_mcp.core.exceptions import BackendUnsupported
+        if not expect_error and not isinstance(e, BackendUnsupported):
+            _FAILED.append(name)
     # Inter-call breathing room — Wind backend can rate-limit / get confused
     # by back-to-back rapid calls. 0.5s pause is invisible to a user.
     time.sleep(0.5)
@@ -350,13 +358,15 @@ def main() -> int:
     ), only)
 
     # ── Portfolio (WPF/WPS/WPD) — requires PMS/AMS license ──────────────
+    # expect_error: dummy portfolio + no PMS/AMS license on this account, so
+    # failures here are informational and don't flip the exit code.
     _run("portfolio_snapshot", lambda: handle_portfolio_snapshot(
         PortfolioSnapshotInput(
             portfolio_name="test_portfolio",
             fields="nav,return_1d,total_asset",
             options="view=AMS",
         )
-    ), only)
+    ), only, expect_error=True)
 
     _run("portfolio_series", lambda: handle_portfolio_series(
         PortfolioSeriesInput(
@@ -366,7 +376,7 @@ def main() -> int:
             end_date="2026-05-23",
             options="view=AMS;Period=D",
         )
-    ), only)
+    ), only, expect_error=True)
 
     _run("portfolio_report", lambda: handle_portfolio_report(
         PortfolioReportInput(
@@ -374,7 +384,7 @@ def main() -> int:
             table_name="Performance",
             options="view=AMS",
         )
-    ), only)
+    ), only, expect_error=True)
 
     # ── Cleanup ──────────────────────────────────────────────────────────
     if not keep_open:
@@ -384,6 +394,10 @@ def main() -> int:
     else:
         print("\n(keeping Excel open per --keep-excel-open)")
 
+    if _FAILED:
+        print(f"\n❌ {len(_FAILED)} handler(s) failed unexpectedly: "
+              f"{', '.join(_FAILED)}")
+        return 1
     return 0
 
 

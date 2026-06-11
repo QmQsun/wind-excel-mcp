@@ -191,6 +191,24 @@ def handle_realtime(params: RealtimeInput) -> list[dict]:
                     break
             time.sleep(0.1)
 
+    # A subscription that NEVER ticked still reads 0 / empty after the
+    # deadline (bad or unentitled code) — and a 0.0 "price" would flow
+    # downstream as a real quote. A real security can't have a zero price,
+    # so when the subscribed set includes at least one price field and a
+    # code's EVERY subscribed field is still 0/None, null that code's row.
+    # (Skip the check when only legitimately-zeroable fields like Change /
+    # Volume were subscribed — a flat stock would be indistinguishable.)
+    _PRICE_FIELDS = {"LastPrice", "PreClose", "Open", "High", "Low"}
+    if any(f in _PRICE_FIELDS for f in needed_rtd_fields):
+        for rr in raw:
+            vals = [rr.get(f) for f in needed_rtd_fields]
+            if vals and all(
+                v is None or (isinstance(v, (int, float)) and v == 0)
+                for v in vals
+            ):
+                for f in needed_rtd_fields:
+                    rr[f] = None
+
     # Project requested fields back, computing derived ones
     out: list[dict] = []
     for i, code in enumerate(codes):

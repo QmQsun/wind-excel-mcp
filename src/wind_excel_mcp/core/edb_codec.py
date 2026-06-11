@@ -208,7 +208,7 @@ def _pack_zip(json_bytes: bytes) -> bytes:
         0, 0,         # this-disk / cd-disk
         1, 1,         # entries-this-disk / entries-total
         len(cdh),     # cd size
-        len(lfh) + len(dd),  # cd offset
+        len(lfh) + len(deflated) + len(dd),  # cd offset (from file start)
         0,            # comment length
     )
 
