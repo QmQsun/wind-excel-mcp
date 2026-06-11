@@ -1,8 +1,12 @@
 """wind-excel-mcp server — entry point.
 
 Exposes Wind tools backed by the Excel add-in (no WindPy required).
-All tools registered, all handlers currently raise NotImplementedError or
-BackendUnsupported. Phase 2b/2c will fill in the implementations.
+
+Tools are declared async and delegate their blocking COM work to the
+single-thread Excel executor (core/com_executor.py). mcp 1.27.1 runs sync
+tools INLINE on the asyncio event loop — with sync defs, one long Excel
+call froze the whole server (other clients, pings, and the cowork proxy's
+initialize handshake). The single worker also serializes Excel access.
 
 Run:
     python -m wind_excel_mcp.server          # stdio (default; for Claude Code / MCP clients)
@@ -37,6 +41,7 @@ if sys.stdout is None or sys.stderr is None:
 from mcp.server.fastmcp import FastMCP
 
 from .formatters import format_response
+from .core.com_executor import run_in_excel_thread
 
 from .models.inputs import (
     SnapshotInput, HistoricalInput, MinuteBarsInput, TicksInput,
@@ -85,52 +90,52 @@ mcp = FastMCP(
 # === Core Data Tools ===
 
 @mcp.tool()
-def wind_get_snapshot(params: SnapshotInput) -> str:
+async def wind_get_snapshot(params: SnapshotInput) -> str:
     """Cross-sectional data for securities (WSS, via Excel formula)."""
-    data = handle_snapshot(params)
+    data = await run_in_excel_thread(handle_snapshot, params)
     return format_response(data, params.response_format.value)
 
 
 @mcp.tool()
-def wind_get_historical(params: HistoricalInput) -> str:
+async def wind_get_historical(params: HistoricalInput) -> str:
     """Daily time series data (WSD, via Excel formula)."""
-    data = handle_historical(params)
+    data = await run_in_excel_thread(handle_historical, params)
     return format_response(data, params.response_format.value)
 
 
 @mcp.tool()
-def wind_get_minute_bars(params: MinuteBarsInput) -> str:
+async def wind_get_minute_bars(params: MinuteBarsInput) -> str:
     """Intraday minute bars (WSI, via Excel formula)."""
-    data = handle_minute_bars(params)
+    data = await run_in_excel_thread(handle_minute_bars, params)
     return format_response(data, params.response_format.value)
 
 
 @mcp.tool()
-def wind_get_ticks(params: TicksInput) -> str:
+async def wind_get_ticks(params: TicksInput) -> str:
     """Tick-level data (WST, via Excel formula)."""
-    data = handle_ticks(params)
+    data = await run_in_excel_thread(handle_ticks, params)
     return format_response(data, params.response_format.value)
 
 
 @mcp.tool()
-def wind_get_realtime(params: RealtimeInput) -> str:
+async def wind_get_realtime(params: RealtimeInput) -> str:
     """Real-time quotes (via Excel RTD — `=RTD("wdf.rtq",,...)`).
 
     Note: this Wind account licenses RTD but NOT the WSQ formula. We use
     RTD instead. Field name vocabulary is RTD-specific (LastPrice, Volume, etc.)."""
-    data = handle_realtime(params)
+    data = await run_in_excel_thread(handle_realtime, params)
     return format_response(data, params.response_format.value)
 
 
 @mcp.tool()
-def wind_get_dataset(params: DatasetInput) -> str:
+async def wind_get_dataset(params: DatasetInput) -> str:
     """Structured datasets (WSET — indexconstituent / sectorconstituent / IPO / etc., via Excel formula)."""
-    data = handle_dataset(params)
+    data = await run_in_excel_thread(handle_dataset, params)
     return format_response(data, params.response_format.value)
 
 
 @mcp.tool()
-def wind_get_macro(params: MacroInput) -> str:
+async def wind_get_macro(params: MacroInput) -> str:
     """Macro indicators (EDB).
 
     Supported via the wizard-format comment-payload trick: =edb() reads its
@@ -138,112 +143,112 @@ def wind_get_macro(params: MacroInput) -> str:
     Wind EDB JSON schema. Each requested code gets its own =edb() spill block
     on the scratch sheet; results merged by date.
     """
-    data = handle_macro(params)
+    data = await run_in_excel_thread(handle_macro, params)
     return format_response(data, params.response_format.value)
 
 
 @mcp.tool()
-def wind_get_sector_series(params: SectorSeriesInput) -> str:
+async def wind_get_sector_series(params: SectorSeriesInput) -> str:
     """Sector time series (WSES, single field, via Excel formula)."""
-    data = handle_sector_series(params)
+    data = await run_in_excel_thread(handle_sector_series, params)
     return format_response(data, params.response_format.value)
 
 
 @mcp.tool()
-def wind_get_sector_snapshot(params: SectorSnapshotInput) -> str:
+async def wind_get_sector_snapshot(params: SectorSnapshotInput) -> str:
     """Sector snapshot (WSEE, single field, via Excel formula)."""
-    data = handle_sector_snapshot(params)
+    data = await run_in_excel_thread(handle_sector_snapshot, params)
     return format_response(data, params.response_format.value)
 
 
 @mcp.tool()
-def wind_run_screen(params: ScreenInput) -> str:
+async def wind_run_screen(params: ScreenInput) -> str:
     """Execute a saved screening scheme (WEQS, via Excel formula)."""
-    data = handle_screen(params)
+    data = await run_in_excel_thread(handle_screen, params)
     return format_response(data, params.response_format.value)
 
 
 @mcp.tool()
-def wind_dynamic_screen(params: DynamicScreenInput) -> str:
+async def wind_dynamic_screen(params: DynamicScreenInput) -> str:
     """Dynamic screening: WSS + in-memory filter/rank."""
-    data = handle_dynamic_screen(params)
+    data = await run_in_excel_thread(handle_dynamic_screen, params)
     return format_response(data, params.response_format.value)
 
 
 @mcp.tool()
-def wind_get_estimates(params: EstimatesInput) -> str:
+async def wind_get_estimates(params: EstimatesInput) -> str:
     """Analyst estimates (WSS with est_* fields, via Excel formula)."""
-    data = handle_estimates(params)
+    data = await run_in_excel_thread(handle_estimates, params)
     return format_response(data, params.response_format.value)
 
 
 @mcp.tool()
-def wind_get_holders(params: HoldersInput) -> str:
+async def wind_get_holders(params: HoldersInput) -> str:
     """Top holders / institutional holdings (WSS or WSET, via Excel formula)."""
-    data = handle_holders(params)
+    data = await run_in_excel_thread(handle_holders, params)
     return format_response(data, params.response_format.value)
 
 
 @mcp.tool()
-def wind_get_stock_connect(params: StockConnectInput) -> str:
+async def wind_get_stock_connect(params: StockConnectInput) -> str:
     """Stock Connect (Northbound/Southbound) flows (WSET/WSS, via Excel formula)."""
-    data = handle_stock_connect(params)
+    data = await run_in_excel_thread(handle_stock_connect, params)
     return format_response(data, params.response_format.value)
 
 
 @mcp.tool()
-def wind_get_calendar(params: EventCalendarInput) -> str:
+async def wind_get_calendar(params: EventCalendarInput) -> str:
     """Event calendar — IPO, dividend, earnings, restricted-share (WSET, via Excel formula)."""
-    data = handle_calendar(params)
+    data = await run_in_excel_thread(handle_calendar, params)
     return format_response(data, params.response_format.value)
 
 
 @mcp.tool()
-def wind_get_trading_days(params: TradingDaysInput) -> str:
+async def wind_get_trading_days(params: TradingDaysInput) -> str:
     """Trading-day sequence (TDAYS, via Excel formula)."""
-    data = handle_trading_days(params)
+    data = await run_in_excel_thread(handle_trading_days, params)
     return format_response(data, params.response_format.value)
 
 
 @mcp.tool()
-def wind_get_date_offset(params: DateOffsetInput) -> str:
+async def wind_get_date_offset(params: DateOffsetInput) -> str:
     """Date ± N trading days (TDAYSOFFSET, via Excel formula)."""
-    data = handle_date_offset(params)
+    data = await run_in_excel_thread(handle_date_offset, params)
     return format_response(data, params.response_format.value)
 
 
 @mcp.tool()
-def wind_get_days_count(params: DaysCountInput) -> str:
+async def wind_get_days_count(params: DaysCountInput) -> str:
     """Count trading days between dates (TDAYSCOUNT, via Excel formula)."""
-    data = handle_days_count(params)
+    data = await run_in_excel_thread(handle_days_count, params)
     return format_response(data, params.response_format.value)
 
 
 @mcp.tool()
-def wind_company_profile(params: CompanyProfileInput) -> str:
+async def wind_company_profile(params: CompanyProfileInput) -> str:
     """Composite company profile (WSS + WSD)."""
-    data = handle_company_profile(params)
+    data = await run_in_excel_thread(handle_company_profile, params)
     return format_response(data, params.response_format.value)
 
 
 @mcp.tool()
-def wind_portfolio_report(params: PortfolioReportInput) -> str:
+async def wind_portfolio_report(params: PortfolioReportInput) -> str:
     """Wind PMS/AMS portfolio report (WPF). Requires PMS/AMS license."""
-    data = handle_portfolio_report(params)
+    data = await run_in_excel_thread(handle_portfolio_report, params)
     return format_response(data, params.response_format.value)
 
 
 @mcp.tool()
-def wind_portfolio_snapshot(params: PortfolioSnapshotInput) -> str:
+async def wind_portfolio_snapshot(params: PortfolioSnapshotInput) -> str:
     """Wind PMS/AMS portfolio snapshot (WPS). Requires PMS/AMS license."""
-    data = handle_portfolio_snapshot(params)
+    data = await run_in_excel_thread(handle_portfolio_snapshot, params)
     return format_response(data, params.response_format.value)
 
 
 @mcp.tool()
-def wind_portfolio_series(params: PortfolioSeriesInput) -> str:
+async def wind_portfolio_series(params: PortfolioSeriesInput) -> str:
     """Wind PMS/AMS portfolio time series (WPD). Requires PMS/AMS license."""
-    data = handle_portfolio_series(params)
+    data = await run_in_excel_thread(handle_portfolio_series, params)
     return format_response(data, params.response_format.value)
 
 

@@ -41,10 +41,10 @@ logger = logging.getLogger(__name__)
 
 # Global serialization lock for the WHOLE "clear scratch -> write formula ->
 # calculate -> read result" sequence. Excel + one scratch sheet can only do one
-# such sequence reliably at a time; concurrent tool calls (e.g. a client firing
-# several wind_* tools in parallel) would otherwise clobber each other's scratch
-# cells and read back 0 / empty. Sync handlers run in FastMCP's thread pool, so
-# a threading.RLock serializes them. RLock: a handler may nest evaluate_* calls.
+# such sequence reliably at a time. Since 2026-06-12 handlers run on the
+# single-thread COM executor (core/com_executor.py), which already serializes
+# them; this RLock stays as belt-and-suspenders and becomes load-bearing if
+# the executor is ever widened. RLock: a handler may nest evaluate_* calls.
 EXCEL_CALL_LOCK = threading.RLock()
 
 
@@ -52,10 +52,13 @@ EXCEL_CALL_LOCK = threading.RLock()
 # server instance can reap it if this one is Force-killed / crashes (which
 # skips atexit and would otherwise orphan the hidden Excel).
 #
-# The file is keyed by SERVER ROLE (http:<port> vs stdio) so the always-on
-# http instance and a host-spawned stdio instance never read each other's
-# record — otherwise one could reap the OTHER's live Excel on startup.
-def _orphan_pid_file() -> str:
+# One file PER SERVER PROCESS, named <role>_<server-pid>.pid. Role (http:<port>
+# vs stdio) keeps the always-on http instance and stdio instances apart; the
+# embedded server PID lets a starting instance distinguish "orphan from a dead
+# server" (reap) from "live Excel owned by a still-running same-role server"
+# (leave alone — the old single-file-per-role scheme let two concurrent stdio
+# instances kill each other's live Excel). Deleted on clean shutdown.
+def _server_role() -> str:
     import sys
     role = "stdio"
     if "--http" in sys.argv or "--sse" in sys.argv:
@@ -64,39 +67,94 @@ def _orphan_pid_file() -> str:
             if a.startswith("--port="):
                 port = a.split("=", 1)[1]
         role = f"http_{port}"
-    return os.path.join(tempfile.gettempdir(), f"wind_excel_mcp_excel_{role}.pid")
+    return role
 
 
-def _reap_prior_orphan() -> None:
-    """Kill the hidden Excel a PRIOR server instance spawned but never cleaned
-    up (Force-kill / crash skips atexit). We only ever record our own
-    isolate-spawned ``visible=False`` Excel PID, so the recorded process is by
-    construction a headless Excel we own. Before killing we verify it's still
-    alive, named EXCEL, and has NO visible main window — so a recycled PID or
-    the user's interactive (windowed) Excel is never touched.
+def _orphan_pid_file() -> str:
+    return os.path.join(
+        tempfile.gettempdir(),
+        f"wind_excel_mcp_excel_{_server_role()}_{os.getpid()}.pid",
+    )
+
+
+def _pid_alive(pid: int) -> bool:
+    """True if a process with this PID is currently running (Windows).
+
+    NOTE: do NOT use os.kill(pid, 0) here — on Windows that calls
+    TerminateProcess and would KILL the process being probed.
     """
-    pid_file = _orphan_pid_file()
+    import ctypes
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    STILL_ACTIVE = 259
+    ERROR_ACCESS_DENIED = 5
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not h:
+        return ctypes.get_last_error() == ERROR_ACCESS_DENIED  # exists, no access
     try:
-        with open(pid_file) as f:
-            pid = int(f.read().strip())
-    except Exception:
-        return
-    try:
-        ps = (
-            f"$p=Get-Process -Id {pid} -ErrorAction SilentlyContinue;"
-            f"if($p -and $p.Name -eq 'EXCEL' -and $p.MainWindowHandle -eq 0)"
-            f"{{Stop-Process -Id {pid} -Force}}"
-        )
-        subprocess.run(
-            ["powershell", "-NoProfile", "-Command", ps],
-            capture_output=True, timeout=15,
-        )
-        logger.info("Reaped prior orphan Excel pid=%s (if still headless)", pid)
-    except Exception as e:
-        logger.debug("Orphan reap skipped: %s", e)
+        code = ctypes.c_ulong()
+        if not k32.GetExitCodeProcess(h, ctypes.byref(code)):
+            return False
+        return code.value == STILL_ACTIVE
     finally:
+        k32.CloseHandle(h)
+
+
+def _kill_if_headless_excel(pid: int) -> None:
+    """Force-kill `pid` only if it's still an EXCEL process with NO visible
+    main window — a recycled PID or the user's interactive (windowed) Excel
+    is never touched."""
+    ps = (
+        f"$p=Get-Process -Id {pid} -ErrorAction SilentlyContinue;"
+        f"if($p -and $p.Name -eq 'EXCEL' -and $p.MainWindowHandle -eq 0)"
+        f"{{Stop-Process -Id {pid} -Force}}"
+    )
+    subprocess.run(
+        ["powershell", "-NoProfile", "-Command", ps],
+        capture_output=True, timeout=15,
+    )
+
+
+def _reap_prior_orphans() -> None:
+    """Kill hidden Excels that PRIOR server instances spawned but never
+    cleaned up (Force-kill / crash skips atexit). Scans all pidfiles for this
+    role; a file whose owning server process is STILL ALIVE is left alone.
+    Only our own isolate-spawned ``visible=False`` Excel PIDs are ever
+    recorded, and `_kill_if_headless_excel` re-verifies before killing.
+    """
+    import glob
+    import re
+    tmp = tempfile.gettempdir()
+    role = _server_role()
+    # Current per-process files + a legacy single-per-role file from the
+    # pre-2026-06-12 naming (no owner PID embedded — treat as orphaned).
+    candidates = glob.glob(
+        os.path.join(tmp, f"wind_excel_mcp_excel_{role}_*.pid")
+    ) + glob.glob(os.path.join(tmp, f"wind_excel_mcp_excel_{role}.pid"))
+    for pf in candidates:
+        m = re.search(r"_(\d+)\.pid$", os.path.basename(pf))
+        owner_pid = int(m.group(1)) if m and f"_{role}_" in os.path.basename(pf) else None
+        if owner_pid == os.getpid():
+            continue
+        if owner_pid is not None and _pid_alive(owner_pid):
+            logger.info(
+                "Pidfile %s owned by live server pid=%s — leaving its Excel alone",
+                pf, owner_pid,
+            )
+            continue
         try:
-            os.remove(pid_file)
+            with open(pf) as f:
+                excel_pid = int(f.read().strip())
+        except Exception:
+            excel_pid = None
+        if excel_pid is not None:
+            try:
+                _kill_if_headless_excel(excel_pid)
+                logger.info("Reaped prior orphan Excel pid=%s (if still headless)", excel_pid)
+            except Exception as e:
+                logger.debug("Orphan reap skipped: %s", e)
+        try:
+            os.remove(pf)
         except Exception:
             pass
 
@@ -249,6 +307,12 @@ class ExcelSession:
                 self.app.quit()
             except Exception as e:
                 logger.debug("App quit failed (continuing): %s", e)
+            # Our Excel is gone (or going) — drop the orphan record so a
+            # future instance can't act on a recycled PID.
+            try:
+                os.remove(_orphan_pid_file())
+            except Exception:
+                pass
         # If we attached, leave the user's Excel + workbook entirely alone.
 
         self.app = None
@@ -344,7 +408,7 @@ class ExcelSession:
         call, no extra Excel.exe) but at the cost of safety.
         """
         if ISOLATE_MODE:
-            _reap_prior_orphan()  # clean up a prior instance's orphaned Excel
+            _reap_prior_orphans()  # clean up prior instances' orphaned Excels
             self.app = xw.App(visible=False, add_book=False)
             self._we_spawned = True
             _record_spawned_excel(self.app.pid)
@@ -572,10 +636,24 @@ def get_session() -> ExcelSession:
 
 
 def shutdown_session() -> None:
-    """Best-effort shutdown of the singleton."""
+    """Best-effort shutdown of the singleton.
+
+    The COM objects live on the dedicated excel-com worker thread
+    (core/com_executor.py); quitting them from the atexit (main) thread
+    would cross COM apartments. Route through the executor when possible,
+    falling back to a direct call (e.g. executor already shut down).
+    """
     inst = ExcelSession._instance
-    if inst is not None:
-        inst.shutdown()
+    if inst is None:
+        return
+    try:
+        from .com_executor import EXCEL_EXECUTOR
+        EXCEL_EXECUTOR.submit(inst.shutdown).result(timeout=20)
+    except Exception:
+        try:
+            inst.shutdown()
+        except Exception as e:
+            logger.debug("Direct shutdown fallback failed: %s", e)
 
 
 # Register cleanup on process exit so the scratch sheet is removed even
