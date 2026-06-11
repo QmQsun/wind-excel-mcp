@@ -19,7 +19,6 @@ This handler currently surfaces the southbound (HK-stocks) path.
 from __future__ import annotations
 
 import math
-from datetime import date, datetime
 from typing import Any
 
 from ..core.converter import ensure_wind_codes
@@ -27,6 +26,7 @@ from ..core.excel_app import get_session
 from ..core.formula import _q, evaluate_scalar
 from ..core.validators import validate_wind_codes
 from ..models.inputs import StockConnectInput
+from ..utils import default_trade_date
 
 
 def _safe(v: Any) -> Any:
@@ -58,7 +58,15 @@ def handle_stock_connect(params: StockConnectInput) -> list[dict]:
 
     codes = _coerce_codes_list(params.codes)
 
-    # Extract tradeDate from options or default to last weekday
+    # tradeDate priority: options 'tradeDate=' > explicit begin_date >
+    # last completed trading day. The hks_share_* UDFs take a single
+    # absolute date — ranges aren't supported.
+    if "end_date" in params.model_fields_set and params.end_date:
+        raise ValueError(
+            "wind_get_stock_connect returns a single-date holdings snapshot; "
+            "date ranges are not supported. Pass the date via begin_date "
+            "(YYYYMMDD) and omit end_date."
+        )
     opts = params.options or ""
     trade_date = ""
     for kv in opts.split(";"):
@@ -66,12 +74,17 @@ def handle_stock_connect(params: StockConnectInput) -> list[dict]:
             k, _, v = kv.partition("=")
             if k.strip().lower() in ("tradedate", "tradingdate"):
                 trade_date = v.strip()
+    if not trade_date and "begin_date" in params.model_fields_set and params.begin_date:
+        b = params.begin_date.strip()
+        if not b.replace("-", "").isdigit():
+            raise ValueError(
+                f"wind_get_stock_connect begin_date must be an absolute date "
+                f"(YYYYMMDD or YYYY-MM-DD), got {b!r}. Date macros aren't "
+                "supported here."
+            )
+        trade_date = b
     if not trade_date:
-        from datetime import timedelta
-        d = datetime.now().date() - timedelta(days=1)
-        while d.weekday() >= 5:
-            d -= timedelta(days=1)
-        trade_date = d.strftime("%Y%m%d")
+        trade_date = default_trade_date(codes)
     trade_date = _to_yyyymmdd(trade_date)
 
     sess = get_session()
@@ -94,6 +107,7 @@ def handle_stock_connect(params: StockConnectInput) -> list[dict]:
             ))
         except Exception as e:
             row["hks_share_hksh"] = None
+            row["_error_hksh"] = str(e)
         try:
             row["hks_share_hksz"] = _safe(evaluate_scalar(
                 f'=hks_share_HKSZ({_q(code)},{_q(trade_date)})',
@@ -101,5 +115,6 @@ def handle_stock_connect(params: StockConnectInput) -> list[dict]:
             ))
         except Exception as e:
             row["hks_share_hksz"] = None
+            row["_error_hksz"] = str(e)
         out.append(row)
     return out

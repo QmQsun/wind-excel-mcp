@@ -10,22 +10,14 @@ license layer.
 """
 from __future__ import annotations
 
-from datetime import datetime, timedelta
-
 from ..core.converter import ensure_wind_codes
 from ..core.exceptions import FormulaError
 from ..core.excel_app import get_session
 from ..core.formula import build_wss_formula, evaluate_spill
 from ..core.validators import validate_wind_codes
 from ..models.inputs import EstimatesInput
+from ..utils import default_trade_date
 from .snapshot import _safe_num
-
-
-def _last_trading_day_iso() -> str:
-    d = datetime.now().date() - timedelta(days=1)
-    while d.weekday() >= 5:
-        d -= timedelta(days=1)
-    return d.strftime("%Y%m%d")
 
 
 def handle_estimates(params: EstimatesInput) -> list[dict]:
@@ -45,7 +37,7 @@ def handle_estimates(params: EstimatesInput) -> list[dict]:
     # UDF call (todo: add separate ratings handler).
     opts = params.options or ""
     if "tradingdate=" not in opts.lower() and "tradedate=" not in opts.lower():
-        opts = (opts + ";" if opts else "") + f"tradeDate={_last_trading_day_iso()}"
+        opts = (opts + ";" if opts else "") + f"tradeDate={default_trade_date(codes)}"
 
     # Filter out wrating_* fields — they fail WSS; warn caller.
     west_fields = [f for f in fields if not f.lower().startswith("wrating")]
@@ -59,9 +51,11 @@ def handle_estimates(params: EstimatesInput) -> list[dict]:
     formula = build_wss_formula(codes, west_fields, opts)
     # Update local var so the merge step below uses the filtered set
     fields = west_fields
+    # H10 is the WSS anchor (see dates.py anchor partition) — A1 shares
+    # calc-chain context with WSD's prior spill and hangs at 'Fetching...'.
     rows = evaluate_spill(
         formula,
-        address="A1",
+        address="H10",
         expected_rows=max(20, len(codes) + 5),
         expected_cols=len(fields) + 2,
         timeout_s=45.0,

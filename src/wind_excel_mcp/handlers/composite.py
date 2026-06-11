@@ -6,6 +6,7 @@ from typing import Any
 
 from ..core.converter import ensure_wind_codes
 from ..core.validators import validate_wind_codes
+from ..utils import default_trade_date
 from ..models.inputs import (
     CompanyProfileInput,
     HistoricalInput,
@@ -28,28 +29,16 @@ PROFILE_FIELD_GROUPS: list[tuple[str, str]] = [
 ]
 
 
-def _last_trading_day_iso() -> str:
-    """Most recent weekday before today (good-enough proxy for last trade day;
-    skips weekends — doesn't catch exchange holidays but rare enough to ignore
-    at the company_profile level)."""
-    from datetime import timedelta
-    d = datetime.now().date() - timedelta(days=1)
-    while d.weekday() >= 5:  # Sat=5, Sun=6
-        d -= timedelta(days=1)
-    return d.strftime("%Y%m%d")
-
-
 def handle_company_profile(params: CompanyProfileInput) -> dict:
-    raw = ensure_wind_codes(params.codes)
-    if isinstance(raw, list):
-        raw = raw[0] if raw else ""
-    codes = validate_wind_codes([raw])
+    # validate_wind_codes splits comma strings itself; take the first code
+    # (the tool is documented as single-code).
+    codes = validate_wind_codes(ensure_wind_codes(params.codes))
     code = codes[0]
 
-    # Use last weekday, not today — during market hours today's fundamental
-    # fields (pe_ttm/pb_lf/etc.) return '无法读取数据!' because they're not
-    # finalized yet.
-    last_trade_iso = _last_trading_day_iso()
+    # Use the last completed trading day, not today — during market hours
+    # today's fundamental fields (pe_ttm/pb_lf/etc.) return '无法读取数据!'
+    # because they're not finalized yet.
+    last_trade_iso = default_trade_date(codes)
 
     # 1) Multi-group snapshot — fetch each group independently so a single
     #    license-restricted field doesn't drop the whole call.

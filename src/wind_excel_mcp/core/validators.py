@@ -11,9 +11,12 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-# Wind code pattern: digits or letters + dot + exchange suffix
+# Wind code pattern: digits or letters (underscore for class shares,
+# e.g. BRK_B.N) + dot + exchange suffix. Matched case-insensitively and
+# canonicalized to uppercase — the converter passes non-SH/SZ/BJ codes
+# through in their original case.
 # Examples: 600030.SH, 000001.SZ, AAPL.O, 00700.HK, SPX.GI, GC.CMX
-_WIND_CODE_RE = re.compile(r"^[A-Za-z0-9]+\.[A-Z]{1,4}$")
+_WIND_CODE_RE = re.compile(r"^[A-Za-z0-9_]+\.[A-Za-z]{1,4}$")
 
 # EDB macro indicator pattern: M + digits
 _EDB_CODE_RE = re.compile(r"^M\d+$")
@@ -57,7 +60,7 @@ def validate_wind_codes(codes: str | list[str]) -> list[str]:
     for code in codes:
         code = code.strip()
         if _WIND_CODE_RE.match(code):
-            valid.append(code)
+            valid.append(code.upper())
         else:
             invalid.append(code)
 

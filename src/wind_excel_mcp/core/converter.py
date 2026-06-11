@@ -30,12 +30,13 @@ logger = logging.getLogger(__name__)
 # Wind format detection regex
 # ──────────────────────────────────────────────
 WIND_FORMAT_RE = re.compile(
-    r"^[A-Za-z0-9]+\.(SH|SZ|BJ|HK|O|N|A|L|T|GI|HI|WI|CSI|SI|OF|SHF|DCE|CZC|CFE|INE)$",
+    r"^[A-Za-z0-9_]+\.(SH|SZ|BJ|HK|O|N|A|L|T|GI|HI|WI|CSI|SI|OF|SHF|DCE|CZC|CFE|INE"
+    r"|KS|KQ|TW|TWO|DE|PA|AX|BOM|FX|NYM|CMX|LME|CBT|NYB|IPE)$",
     re.IGNORECASE,
 )
 
 BBG_FORMAT_RE = re.compile(
-    r"^(.+?)\s+(US|CH|HK|JP|LN|GR|FP|IM|SM|AV|SW|AU|CN|IN|KS|TT|SP|ID|MK|TB|PM|BZ)\s+"
+    r"^(.+?)\s+(US|CH|HK|JP|LN|GR|GY|FP|IM|SM|AV|SW|AU|CN|IN|KS|KQ|TT|SP|ID|MK|TB|PM|BZ)\s+"
     r"(Equity|Index|Comdty|Curncy|Govt|Corp|Mtge|Muni|Pfd|Fund)$",
     re.IGNORECASE,
 )
@@ -64,9 +65,11 @@ def _convert_single(code: str) -> str:
     """Convert a single ticker to Wind format."""
     code = code.strip()
 
-    # Layer 0: Already Wind format?
+    # Layer 0: Already Wind format? Canonicalize to uppercase for ALL
+    # markets — the downstream validator requires an uppercase suffix, so
+    # passing 'aapl.o'/'0700.hk' through unchanged got them rejected.
     if WIND_FORMAT_RE.match(code):
-        return code.upper() if code.split(".")[-1].upper() in ("SH", "SZ", "BJ") else code
+        return code.upper()
 
     # Layer 1: Bloomberg Equity format
     m = BBG_FORMAT_RE.match(code)
@@ -124,6 +127,8 @@ def _convert_equity(ticker: str, market: str) -> str:
         return f"{ticker}.AX"
     elif market == "KS":
         return f"{ticker}.KS"
+    elif market == "KQ":
+        return f"{ticker}.KQ"
     elif market == "SP":
         return f"{ticker}.SI"
     elif market == "IN":
@@ -169,14 +174,19 @@ def _convert_hk_equity(ticker: str) -> str:
 
 
 def _convert_us_equity(ticker: str) -> str:
-    """Convert US equity ticker to Wind using static mapping."""
+    """Convert US equity ticker to Wind using static mapping.
+
+    Bloomberg class shares use a slash (BRK/B); Wind uses an underscore
+    (BRK_B.N) — and '/' can never pass the downstream code validator.
+    """
     mapping = _load_us_exchange_map()
     upper = ticker.upper()
+    wind_ticker = upper.replace("/", "_")
     if upper in mapping:
         exchange = mapping[upper]
-        return f"{upper}.{exchange}"
+        return f"{wind_ticker}.{exchange}"
     logger.info(f"US ticker '{ticker}' not in mapping, defaulting to .O (NASDAQ)")
-    return f"{upper}.O"
+    return f"{wind_ticker}.O"
 
 
 # ──────────────────────────────────────────────
