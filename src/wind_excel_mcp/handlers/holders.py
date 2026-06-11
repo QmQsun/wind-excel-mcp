@@ -21,7 +21,7 @@ from typing import Any
 
 from ..core.converter import ensure_wind_codes
 from ..core.excel_app import get_session
-from ..core.formula import _q, evaluate_batch
+from ..core.formula import _classify_cell_text, _q, evaluate_batch
 from ..core.validators import validate_wind_codes
 from ..models.inputs import HoldersInput
 
@@ -46,8 +46,14 @@ def _coerce_codes_list(codes: str | list[str]) -> list[str]:
 def _safe(v: Any) -> Any:
     if v is None:
         return None
-    if isinstance(v, str) and v.strip() in ("", "##", "无数据"):
-        return None
+    if isinstance(v, str):
+        s = v.strip()
+        if s in ("", "##"):
+            return None
+        # evaluate_batch returns error/pending cells as their raw text
+        # ('无法读取数据!', '参数错误', 'Fetching...', ...) — never holder data.
+        if _classify_cell_text(s) != "ready":
+            return None
     return v
 
 
@@ -79,10 +85,15 @@ def handle_holders(params: HoldersInput) -> list[dict]:
     rpt_date = _extract_rpt_date(params.options)
     sess = get_session()
 
-    # Determine whether the user wants tradable-only variants
+    # Determine whether the user wants tradable-only variants. All four
+    # columns must come from the SAME list — rank N of the tradable list and
+    # rank N of the all-shares list are generally different holders.
+    # s_holder_liqpct = 流通股东持股比例 (pct of tradable share capital).
     is_tradable = params.holder_type == "top10_tradable_holder"
     name_fn = "S_Holder_LiqName" if is_tradable else "S_Holder_Name"
     qty_fn = "S_Holder_LiqQuantity" if is_tradable else "S_Holder_Quantity"
+    pct_fn = "s_holder_liqpct" if is_tradable else "S_Holder_Pct"
+    cat_fn = "S_Holder_LiqShareCategory" if is_tradable else "S_Holder_ShareCategory"
 
     # Build all per-rank formulas up front, then evaluate in ONE batch
     # (single clear/calc/poll) instead of 40 sequential scalar calls per code.
@@ -91,7 +102,7 @@ def handle_holders(params: HoldersInput) -> list[dict]:
     cols = {"holder_name": "A", "holding_shares": "B",
             "holding_ratio": "C", "share_category": "D"}
     fns = {"holder_name": name_fn, "holding_shares": qty_fn,
-           "holding_ratio": "S_Holder_Pct", "share_category": "S_Holder_ShareCategory"}
+           "holding_ratio": pct_fn, "share_category": cat_fn}
 
     formulas: dict[str, str] = {}
     addr_index: dict[str, tuple[str, int, str]] = {}  # addr -> (code, rank, key)

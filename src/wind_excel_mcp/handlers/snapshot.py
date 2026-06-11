@@ -13,28 +13,15 @@ Output schema (matches wind-mcp's WindPy parser for golden parity):
 from __future__ import annotations
 
 import math
-from datetime import datetime, timedelta
 from typing import Any
 
 from ..core.converter import ensure_wind_codes
 from ..core.excel_app import get_session
 from ..core.field_expander import expand_fields
-from ..core.formula import build_wss_formula, evaluate_spill
+from ..core.formula import _classify_cell_text, build_wss_formula, evaluate_spill
 from ..core.validators import validate_wind_codes
 from ..models.inputs import SnapshotInput
-
-
-def _default_trade_date() -> str:
-    """Last COMPLETED trading day as YYYYMMDD (yesterday, skipping weekends).
-
-    Today is avoided on purpose: an in-progress / not-yet-settled session makes
-    WSS multi-field return only the first field. A completed day has full data.
-    Holidays aren't accounted for (rare); pass an explicit tradeDate to override.
-    """
-    d = datetime.now().date() - timedelta(days=1)
-    while d.weekday() >= 5:  # 5=Sat, 6=Sun
-        d -= timedelta(days=1)
-    return d.strftime("%Y%m%d")
+from ..utils import default_trade_date
 
 
 def _coerce_codes_list(codes: str | list[str]) -> list[str]:
@@ -58,7 +45,10 @@ def _safe_num(v: Any) -> Any:
         try:
             return float(s)
         except ValueError:
-            return s  # legit string field (e.g. industry classifier)
+            # Per-cell Wind error text ('无法读取数据!', '无数据', …) is not
+            # data; any other string is a legit field value (e.g. industry
+            # classifier, trade status).
+            return s if _classify_cell_text(s) == "ready" else None
     return v
 
 
@@ -69,9 +59,27 @@ def handle_snapshot(params: SnapshotInput) -> list[dict]:
     # WSS multi-field only populates ALL fields when a tradeDate is given;
     # without one Wind fills just the first field (+ a stray dup). Default to
     # the most recent trading day if the caller didn't specify one.
+    # EXCEPT when priceAdj is present: Wind rejects tradeDate+priceAdj
+    # together ('无法读取数据!'), so we must not inject the default — and a
+    # multi-field call can't work either way, which we surface up front.
     opts = params.options or ""
-    if "tradedate=" not in opts.lower() and "tradingdate=" not in opts.lower():
-        opts = (opts + ";" if opts else "") + f"tradeDate={_default_trade_date()}"
+    low = opts.lower()
+    has_trade_date = "tradedate=" in low or "tradingdate=" in low
+    has_price_adj = "priceadj=" in low
+    if has_trade_date and has_price_adj:
+        raise ValueError(
+            "Wind WSS rejects tradeDate= and priceAdj= together "
+            "('无法读取数据!'). Pass one or the other."
+        )
+    if not has_trade_date and not has_price_adj:
+        opts = (opts + ";" if opts else "") + f"tradeDate={default_trade_date(codes)}"
+    elif has_price_adj and len(fields) > 1:
+        raise ValueError(
+            "Wind WSS with priceAdj= cannot take a tradeDate (Wind rejects the "
+            "combination), but multi-field WSS needs a tradeDate to populate "
+            "all fields. Query one field per call when using priceAdj, or drop "
+            "priceAdj (snapshot prices are unadjusted by definition)."
+        )
 
     formula = build_wss_formula(codes, fields, opts)
     sess = get_session()

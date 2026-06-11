@@ -142,10 +142,20 @@ def handle_dynamic_screen(params: DynamicScreenInput) -> list[dict]:
             rows = [r for r in rows if pred(r)]
 
     if params.rank_by:
-        rows.sort(
-            key=lambda r: (r.get(params.rank_by) is None, r.get(params.rank_by) or 0),
-            reverse=params.rank_descending,
-        )
+        # Rank numeric values only; rows whose rank field is None or
+        # non-numeric go LAST regardless of sort direction (a single
+        # reverse= on a (is_none, value) tuple key would put them first
+        # when descending, and mixed str/float keys raise TypeError).
+        def _rank_val(r: dict) -> float | None:
+            v = r.get(params.rank_by)
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                return v
+            return None
+
+        ranked = [r for r in rows if _rank_val(r) is not None]
+        unranked = [r for r in rows if _rank_val(r) is None]
+        ranked.sort(key=_rank_val, reverse=params.rank_descending)
+        rows = ranked + unranked
 
     if params.top_n is not None:
         rows = rows[: params.top_n]

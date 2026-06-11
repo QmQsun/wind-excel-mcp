@@ -22,7 +22,11 @@ class SnapshotInput(BaseModel):
     )
     options: str = Field(
         default="",
-        description="Optional Wind parameters. e.g. 'tradeDate=20250101;priceAdj=F'",
+        description=(
+            "Optional Wind parameters. e.g. 'tradeDate=20250101' or "
+            "'priceAdj=F' — NOT both: Wind rejects tradeDate+priceAdj "
+            "together, and priceAdj limits the call to a single field."
+        ),
     )
     response_format: ResponseFormat = Field(default=ResponseFormat.MARKDOWN)
 
@@ -132,8 +136,14 @@ class MacroInput(BaseModel):
             "Use Wind terminal's EDB browser or code generator to find codes."
         ),
     )
-    begin_date: str = Field(default="-1Y", description="Start date. Supports date macros.")
-    end_date: str = Field(default="", description="End date.")
+    begin_date: str = Field(
+        default="-1Y",
+        description=(
+            "Start date. Absolute (YYYYMMDD / YYYY-MM-DD) or macros "
+            "-ND/-NW/-NM/-NQ/-NS/-NY/-NTD, ED/LYR/MRQ."
+        ),
+    )
+    end_date: str = Field(default="", description="End date. Empty = today.")
     options: str = Field(default="")
     names: str | list[str] | None = Field(
         default=None,
@@ -237,7 +247,7 @@ class DynamicScreenInput(BaseModel):
         default=True, description="Rank descending (True) or ascending (False)."
     )
     top_n: int | None = Field(
-        default=None, description="Return only top N results after ranking."
+        default=None, ge=1, description="Return only top N results after ranking."
     )
     response_format: ResponseFormat = Field(default=ResponseFormat.MARKDOWN)
 
@@ -292,8 +302,17 @@ class StockConnectInput(BaseModel):
     codes: str | list[str] | None = Field(
         default=None, description="Security codes. None = full northbound summary."
     )
-    begin_date: str = Field(default="-1M")
-    end_date: str = Field(default="")
+    begin_date: str = Field(
+        default="-1M",
+        description=(
+            "Holdings date (single-date snapshot), absolute YYYYMMDD / "
+            "YYYY-MM-DD. Omit for the last completed trading day."
+        ),
+    )
+    end_date: str = Field(
+        default="",
+        description="Not supported — this tool is a single-date snapshot.",
+    )
     options: str = Field(default="")
     response_format: ResponseFormat = Field(default=ResponseFormat.MARKDOWN)
 

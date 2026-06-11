@@ -19,15 +19,22 @@ Output schema (matches wind-mcp's WindPy parser for golden parity):
 """
 from __future__ import annotations
 
+import logging
 from datetime import date, datetime
 from typing import Any
 
 from ..core.converter import ensure_wind_codes
 from ..core.excel_app import get_session
 from ..core.field_expander import expand_fields
-from ..core.formula import build_wsd_formula, evaluate_spill
+from ..core.formula import _classify_cell_text, build_wsd_formula, evaluate_spill
 from ..core.validators import validate_date_range, validate_wind_codes
 from ..models.inputs import HistoricalInput
+
+logger = logging.getLogger(__name__)
+
+# WSD spills ascending by date, so a full read box means the MOST RECENT rows
+# were clipped. ~16k rows ≈ 63 years of daily data.
+_MAX_WSD_ROWS = 16000
 
 
 def _to_iso(d: Any) -> str:
@@ -68,11 +75,17 @@ def handle_historical(params: HistoricalInput) -> list[dict]:
     rows = evaluate_spill(
         formula,
         address="A1",
-        expected_rows=8000,         # cover ~30 years of daily data + buffer
+        expected_rows=_MAX_WSD_ROWS,
         expected_cols=max(2, max(len(fields), len(codes)) + 1),
         timeout_s=60.0,
         session=sess,
     )
+
+    if len(rows) >= _MAX_WSD_ROWS:
+        logger.warning(
+            "WSD spill filled the %d-row read box — result likely truncated "
+            "(most recent dates dropped). Narrow the date range.", _MAX_WSD_ROWS
+        )
 
     if not rows:
         return []
@@ -113,7 +126,7 @@ def _assemble_multi_code(
     spine = evaluate_spill(
         spine_formula,
         address="A1",
-        expected_rows=8000,
+        expected_rows=_MAX_WSD_ROWS,
         expected_cols=3,
         timeout_s=60.0,
         session=sess,
@@ -153,7 +166,9 @@ def _values_match(a: Any, b: Any) -> bool:
 
 
 def _safe_num(v: Any) -> Any:
-    """Pass through floats/ints; NaN/inf → None; strings (e.g. Wind error tags) → None."""
+    """Pass through floats/ints; NaN/inf → None; numeric strings → float;
+    Wind error/placeholder text → None; other strings pass through (WSD has
+    legit text fields: trade_status, sec_name, industry_sw, …)."""
     if v is None:
         return None
     if isinstance(v, (int, float)):
@@ -166,11 +181,11 @@ def _safe_num(v: Any) -> Any:
         return v
     if isinstance(v, str):
         s = v.strip()
-        if not s or s in ("None", "—", "—"):
+        if not s or s in ("None", "—", "–", "--"):
             return None
         # Try to coerce numeric strings (some Wind outputs come as text)
         try:
             return float(s)
         except ValueError:
-            return None
+            return s if _classify_cell_text(s) == "ready" else None
     return v

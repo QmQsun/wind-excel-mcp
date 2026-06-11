@@ -25,7 +25,7 @@ import logging
 from datetime import date, datetime
 from typing import Any
 
-from ..core.edb_codec import encode_edb_comment
+from ..core.edb_codec import _yyyymmdd, encode_edb_comment
 from ..core.excel_app import get_session
 from ..core.formula import evaluate_edb_spill, _serialized
 from ..core.validators import validate_edb_codes, validate_date_range
@@ -34,10 +34,11 @@ from ..models.inputs import MacroInput
 logger = logging.getLogger(__name__)
 
 
-# Each EDB query block gets this many rows of clearance on the scratch sheet
-# so spill regions never overlap. Wind historical EDB can return 1500+ rows
-# for daily series; we over-allocate by 2x.
-_ROWS_PER_BLOCK = 4000
+# Read box per =edb() spill. Each code now gets the WHOLE scratch sheet
+# (cleared between codes), so this only needs to exceed the longest single
+# series Wind can return — ~16k rows ≈ 63 years of daily data. Wind ignores
+# obsFrom and returns full history, so daily series can be long.
+_MAX_EDB_ROWS = 16000
 
 
 def _to_iso(d: Any) -> str:
@@ -78,19 +79,26 @@ def handle_macro(params: MacroInput) -> list[dict]:
     units = _per_code_arg(params.units, len(codes), default="")
     freqs = _per_code_arg(params.freqs, len(codes), default=0)
 
-    # ── drive one =edb() per code, on its own row block ────────────────
+    # Resolve once up front — raises a clear ValueError for macros we can't
+    # resolve, BEFORE any Excel work. Normalized to YYYYMMDD for the encoder
+    # and YYYY-MM-DD for the client-side trim below.
+    begin_resolved, end_resolved = _resolve_date_macros(begin, end)
+    begin_ymd = _yyyymmdd(begin_resolved) if begin_resolved else ""
+    end_ymd = _yyyymmdd(end_resolved) if end_resolved else ""
+    begin_iso = f"{begin_ymd[:4]}-{begin_ymd[4:6]}-{begin_ymd[6:]}" if begin_ymd else ""
+    end_iso = f"{end_ymd[:4]}-{end_ymd[4:6]}-{end_ymd[6:]}" if end_ymd else ""
+
+    # ── drive one =edb() per code; clear the scratch between codes ──────
+    # Each code anchors at A1 on a freshly cleared sheet: a shared sheet with
+    # fixed row blocks let a long spill overflow into the next code's block
+    # and contaminate its series (leftover rows below the next, shorter spill
+    # were read as data — read_spill_region stops only at an empty row).
     sess = get_session()
-    sess.clear_scratch()
 
     per_code_series: dict[str, dict[str, float]] = {}
     metadata_by_code: dict[str, dict[str, str]] = {}
 
     for i, code in enumerate(codes):
-        row = 1 + i * _ROWS_PER_BLOCK
-        anchor_addr = f"A{row}"
-
-        begin_resolved, end_resolved = _resolve_date_macros(begin, end)
-
         # Wind's WDF.dll parser requires a non-empty 'name' field on the metric.
         # If the caller didn't provide one, use the code itself as a stub — this
         # is enough to clear "error:Parse data error" for licensed indicators.
@@ -98,17 +106,16 @@ def handle_macro(params: MacroInput) -> list[dict]:
         unit_for_blob = units[i] or ""
         freq_for_blob = int(freqs[i] or 0)
 
-        blob = encode_edb_comment(
-            code, begin_resolved, end_resolved,
-            name=name_for_blob, unit=unit_for_blob, freq=freq_for_blob,
-        )
-
         try:
+            blob = encode_edb_comment(
+                code, begin_resolved, end_resolved,
+                name=name_for_blob, unit=unit_for_blob, freq=freq_for_blob,
+            )
             metadata, data = evaluate_edb_spill(
                 blob,
-                address=anchor_addr,
-                expected_rows=_ROWS_PER_BLOCK - 100,
-                clear_before=False,
+                address="A1",
+                expected_rows=_MAX_EDB_ROWS,
+                clear_before=True,
                 session=sess,
             )
         except Exception as e:
@@ -117,20 +124,39 @@ def handle_macro(params: MacroInput) -> list[dict]:
             metadata_by_code[code] = {"error": str(e)}
             continue
 
+        if len(data) >= _MAX_EDB_ROWS - 1 - 5:  # box full ⇒ likely clipped
+            logger.warning(
+                "EDB %s spill filled the %d-row read box — series may be "
+                "truncated.", code, _MAX_EDB_ROWS
+            )
+
+        series: dict[str, float] = {}
+        for (d, v) in data:
+            if v is None:
+                continue
+            try:
+                series[_to_iso(d)] = float(v)
+            except (TypeError, ValueError):
+                logger.warning("EDB %s: non-numeric value %r at %r skipped",
+                               code, v, d)
         metadata_by_code[code] = metadata
-        per_code_series[code] = {
-            _to_iso(d): float(v) for (d, v) in data if v is not None
-        }
+        per_code_series[code] = series
 
     # ── merge per-code series by date into wind-mcp's row schema ────────
     all_dates: set[str] = set()
     for series in per_code_series.values():
         all_dates.update(series.keys())
 
-    # Sort ascending (wind-mcp's golden has ascending dates)
+    # Sort ascending (wind-mcp's golden has ascending dates) and trim to the
+    # requested window — Wind's EDB writer ignores obsFrom/obsTo and returns
+    # the full history, so the window must be enforced client-side.
     sorted_dates = sorted(all_dates)
     rows: list[dict] = []
     for d in sorted_dates:
+        if begin_iso and d < begin_iso:
+            continue
+        if end_iso and d > end_iso:
+            continue
         row_dict: dict[str, Any] = {"date": d}
         for code in codes:
             row_dict[code] = per_code_series.get(code, {}).get(d)
@@ -147,35 +173,76 @@ def handle_macro(params: MacroInput) -> list[dict]:
 def _resolve_date_macros(begin: str, end: str) -> tuple[str, str]:
     """Resolve Wind-style relative date macros to YYYYMMDD for the EDB encoder.
 
-    Supports: '-NY', '-NM', '-ND' (years/months/days back from today), empty
-    end-date → today. Absolute dates pass through (encoder accepts them).
+    The =EDB() comment payload only takes absolute dates, so every macro the
+    validator admits must be resolved HERE (WSD/TDays pass macros through to
+    Wind natively; EDB cannot). Supported:
+
+      numeric:  -ND/-NW/-NM/-NQ/-NS/-NY (calendar), -NTD (trading days,
+                approximated as ceil(N*7/5)+3 calendar days)
+      special:  ED (the end date), LYR (Dec 31 last year), MRQ (most recent
+                completed quarter end)
+      absolute: YYYYMMDD / YYYY-MM-DD pass through
+
+    Anything else raises ValueError up front — better than the encoder dying
+    later with an opaque "cannot parse date".
     """
     from datetime import timedelta
     today = datetime.now().date()
 
-    def resolve(s: str) -> str:
+    def unsupported(s: str) -> ValueError:
+        return ValueError(
+            f"Unsupported date macro for wind_get_macro: {s!r}. "
+            "Use -ND/-NW/-NM/-NQ/-NS/-NY/-NTD, ED/LYR/MRQ, or an absolute date."
+        )
+
+    def resolve(s: str, ref_end: str | None = None) -> str:
         s = s.strip()
         if not s:
             return today.strftime("%Y%m%d")
+        upper = s.upper()
+        if upper == "ED":
+            return ref_end or today.strftime("%Y%m%d")
+        if upper == "LYR":
+            return date(today.year - 1, 12, 31).strftime("%Y%m%d")
+        if upper == "MRQ":
+            quarters = [
+                date(today.year, 3, 31), date(today.year, 6, 30),
+                date(today.year, 9, 30), date(today.year, 12, 31),
+                date(today.year - 1, 12, 31),
+            ]
+            return max(q for q in quarters if q < today).strftime("%Y%m%d")
         if s[:1] in "+-":
             sign = 1 if s[0] == "+" else -1
+            body = s[1:].upper()
+            unit = "TD" if body.endswith("TD") else body[-1:]
             try:
-                amount = int(s[1:-1])
-                unit = s[-1].upper()
-            except (ValueError, IndexError):
-                return s  # pass through; encoder may reject
+                amount = int(body[: -len(unit)])
+            except ValueError:
+                raise unsupported(s)
             if unit == "D":
                 d = today + sign * timedelta(days=amount)
+            elif unit == "TD":  # trading days ≈ calendar days * 7/5 + buffer
+                d = today + sign * timedelta(days=-(-amount * 7 // 5) + 3)
+            elif unit == "W":
+                d = today + sign * timedelta(weeks=amount)
             elif unit == "M":
                 d = _add_months(today, sign * amount)
+            elif unit == "Q":
+                d = _add_months(today, sign * amount * 3)
+            elif unit == "S":  # semester (half-year)
+                d = _add_months(today, sign * amount * 6)
             elif unit == "Y":
                 d = _add_months(today, sign * amount * 12)
             else:
-                return s
+                raise unsupported(s)
             return d.strftime("%Y%m%d")
-        return s  # absolute date; encoder normalizes
+        import re
+        if re.fullmatch(r"\d{4}[-/]?\d{1,2}[-/]?\d{1,2}", s):
+            return s  # absolute date; encoder normalizes
+        raise unsupported(s)  # incl. report-period macros (LQ1) + macro arithmetic (ED-10D)
 
-    return resolve(begin), resolve(end)
+    end_resolved = resolve(end)
+    return resolve(begin, ref_end=end_resolved), end_resolved
 
 
 def _add_months(d: date, months: int) -> date:
