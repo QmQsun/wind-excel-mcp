@@ -148,11 +148,11 @@ class MacroInput(BaseModel):
     names: str | list[str] | None = Field(
         default=None,
         description=(
-            "Optional human-readable Chinese name(s) for each EDB code (one per "
-            "code, comma-separated or list). Wind's WDF.dll uses the name as "
-            "metadata during query parsing; if omitted we fall back to the code "
-            "string. For best results pass the catalog Chinese name "
-            "(e.g. '中国:GDP:现价:当季值')."
+            "Chinese catalog name(s) for each EDB code (one per code, "
+            "comma-separated or list), e.g. '中国:GDP:现价:当季值'. STRONGLY "
+            "recommended: Wind's WDF.dll parses it as metadata, and some "
+            "indicators (verified live: M5567876) return 'Parse data error' "
+            "without it — pass freqs too for those."
         ),
     )
     units: str | list[str] | None = Field(
@@ -265,15 +265,17 @@ class EstimatesInput(BaseModel):
     metrics: list[str] = Field(
         default=[
             # west_* (Wind Estimate System) — Excel field family. NOT 'est_*'.
-            # Per-field verification 2026-05-29 against account B:
-            #   ✅ west_eps_fy1 / fy2 / fy3, west_netprofit_fy1,
-            #      west_eps_chg_1w / 1m / 3m
+            # Per-field verification 2026-06-12 (live):
+            #   ✅ west_eps_fy1 / fy2 / fy3, west_netprofit_fy1
+            #   ❌ west_eps_chg_1w / 1m / 3m — worked 2026-05-29, now return
+            #      '无法读取数据' (Wind-side change); excluded from the default
+            #      because ONE failing field fails the whole WSS call. Pass
+            #      them explicitly to retry.
             #   ❌ west_roe_fy1 (excluded — Wind says '无法读取数据')
             # wrating_* fields don't work via WSS; use direct UDF
             # =s_wrating_avg(code,date,period) for those.
             "west_eps_fy1", "west_eps_fy2", "west_eps_fy3",
             "west_netprofit_fy1",
-            "west_eps_chg_1w", "west_eps_chg_1m", "west_eps_chg_3m",
         ],
         description=(
             "Estimate field names. Wind Excel uses 'west_*' (WIND Estimate System), "

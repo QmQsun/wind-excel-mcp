@@ -26,6 +26,7 @@ from datetime import date, datetime
 from typing import Any
 
 from ..core.edb_codec import _yyyymmdd, encode_edb_comment
+from ..core.exceptions import FormulaError
 from ..core.excel_app import get_session
 from ..core.formula import evaluate_edb_spill, _serialized
 from ..core.validators import validate_edb_codes, validate_date_range
@@ -111,13 +112,29 @@ def handle_macro(params: MacroInput) -> list[dict]:
                 code, begin_resolved, end_resolved,
                 name=name_for_blob, unit=unit_for_blob, freq=freq_for_blob,
             )
-            metadata, data = evaluate_edb_spill(
-                blob,
-                address="A1",
-                expected_rows=_MAX_EDB_ROWS,
-                clear_before=True,
-                session=sess,
-            )
+            # WDF.dll's 'error:Parse data error' is TRANSIENT: live sequences
+            # on 2026-06-12 showed the identical blob failing once and then
+            # succeeding seconds later (and vice versa). Retry up to 2x.
+            for attempt in (1, 2, 3):
+                try:
+                    metadata, data = evaluate_edb_spill(
+                        blob,
+                        address="A1",
+                        expected_rows=_MAX_EDB_ROWS,
+                        clear_before=True,
+                        session=sess,
+                    )
+                    break
+                except Exception as e:
+                    if attempt < 3 and "Parse data error" in str(e):
+                        logger.warning(
+                            "EDB %s attempt %d hit transient parse error — "
+                            "retrying", code, attempt,
+                        )
+                        import time
+                        time.sleep(1.0)
+                        continue
+                    raise
         except Exception as e:
             logger.warning("EDB %s failed: %s", code, e)
             per_code_series[code] = {}
@@ -141,6 +158,22 @@ def handle_macro(params: MacroInput) -> list[dict]:
                                code, v, d)
         metadata_by_code[code] = metadata
         per_code_series[code] = series
+
+    # Every code failed → surface it. Returning [] looks like "no data in
+    # the window" while the real cause (often Wind's 'error:Parse data
+    # error') stays buried in server logs. Verified live 2026-06-12: some
+    # indicators (e.g. M5567876) REQUIRE the catalog name/freq metadata —
+    # the name=code stub is not always enough.
+    errors = {c: metadata_by_code.get(c, {}).get("error") for c in codes}
+    if codes and all(errors.values()):
+        detail = "; ".join(f"{c}: {e}" for c, e in errors.items())
+        raise FormulaError(
+            "=edb()",
+            f"all requested EDB codes failed — {detail}. If the error is "
+            "'Parse data error', pass the indicator's catalog metadata: "
+            "names= (Chinese catalog name, e.g. '中国:GDP:现价:当季值') and "
+            "freqs= (5=quarterly, 4=monthly, 3=weekly, 2=daily).",
+        )
 
     # ── merge per-code series by date into wind-mcp's row schema ────────
     all_dates: set[str] = set()
