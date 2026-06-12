@@ -58,10 +58,11 @@ def handle_stock_connect(params: StockConnectInput) -> list[dict]:
 
     codes = _coerce_codes_list(params.codes)
 
-    # tradeDate priority: options 'tradeDate=' > explicit begin_date >
-    # last completed trading day. The hks_share_* UDFs take a single
-    # absolute date — ranges aren't supported.
-    if "end_date" in params.model_fields_set and params.end_date:
+    # tradeDate priority: options 'tradeDate=' > begin_date > last completed
+    # trading day. The hks_share_* UDFs take a single absolute date — ranges
+    # aren't supported. (begin_date defaults to "" so a client echoing the
+    # schema default can never poison the call.)
+    if params.end_date:
         raise ValueError(
             "wind_get_stock_connect returns a single-date holdings snapshot; "
             "date ranges are not supported. Pass the date via begin_date "
@@ -74,9 +75,9 @@ def handle_stock_connect(params: StockConnectInput) -> list[dict]:
             k, _, v = kv.partition("=")
             if k.strip().lower() in ("tradedate", "tradingdate"):
                 trade_date = v.strip()
-    if not trade_date and "begin_date" in params.model_fields_set and params.begin_date:
+    if not trade_date and params.begin_date:
         b = params.begin_date.strip()
-        if not b.replace("-", "").isdigit():
+        if b and not b.replace("-", "").isdigit():
             raise ValueError(
                 f"wind_get_stock_connect begin_date must be an absolute date "
                 f"(YYYYMMDD or YYYY-MM-DD), got {b!r}. Date macros aren't "

@@ -121,15 +121,21 @@ async def main() -> None:
         try:
             async with upstream_session() as upstream:
                 # Forward the CallToolResult itself so isError survives.
-                return await asyncio.wait_for(
-                    upstream.call_tool(name, args), CALL_TIMEOUT_S
-                )
-        except TimeoutError:
-            return _error_result(
-                f"wind-excel-mcp: upstream call '{name}' exceeded "
-                f"{CALL_TIMEOUT_S}s — Excel/Wind is likely wedged. Check the "
-                "Wind terminal (logged in?) and the 8082 instance."
-            )
+                # The timeout MUST be caught INSIDE the async-with: if it
+                # propagated through the context managers, anyio would wrap
+                # it into an ExceptionGroup and an outer `except
+                # TimeoutError` would never match (verified on anyio 4.13).
+                try:
+                    return await asyncio.wait_for(
+                        upstream.call_tool(name, args), CALL_TIMEOUT_S
+                    )
+                except TimeoutError:
+                    return _error_result(
+                        f"wind-excel-mcp: upstream call '{name}' exceeded "
+                        f"{CALL_TIMEOUT_S}s — Excel/Wind is likely wedged. "
+                        "Check the Wind terminal (logged in?) and the 8082 "
+                        "instance."
+                    )
         except Exception as e:
             return _error_result(
                 f"wind-excel-mcp: upstream {UPSTREAM_URL} unreachable or "

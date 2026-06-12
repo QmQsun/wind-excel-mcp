@@ -303,7 +303,7 @@ class StockConnectInput(BaseModel):
         default=None, description="Security codes. None = full northbound summary."
     )
     begin_date: str = Field(
-        default="-1M",
+        default="",
         description=(
             "Holdings date (single-date snapshot), absolute YYYYMMDD / "
             "YYYY-MM-DD. Omit for the last completed trading day."

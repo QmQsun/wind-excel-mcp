@@ -100,6 +100,33 @@ def _pid_alive(pid: int) -> bool:
         k32.CloseHandle(h)
 
 
+def _owner_is_live_server(pid: int) -> bool:
+    """True iff `pid` is a live python/pythonw process actually running
+    wind_excel_mcp. A bare liveness check is identity-blind — Windows
+    recycles PIDs aggressively, and skipping a reap because some UNRELATED
+    process happens to hold the dead server's PID would leave its orphaned
+    Excel unreapable (and the stale pidfile blocking every future start).
+    """
+    if not _pid_alive(pid):
+        return False
+    try:
+        ps = (
+            f"$p=Get-CimInstance Win32_Process -Filter 'ProcessId={pid}' "
+            f"-ErrorAction SilentlyContinue; if($p){{$p.Name+'|'+$p.CommandLine}}"
+        )
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps],
+            capture_output=True, timeout=15, text=True,
+        ).stdout.strip()
+        if not out:
+            return False
+        name, _, cmdline = out.partition("|")
+        return "python" in name.lower() and "wind_excel_mcp" in cmdline.replace("-", "_")
+    except Exception as e:
+        logger.debug("Owner identity check failed (assuming live): %s", e)
+        return True  # fail safe: never kill when unsure
+
+
 def _kill_if_headless_excel(pid: int) -> None:
     """Force-kill `pid` only if it's still an EXCEL process with NO visible
     main window — a recycled PID or the user's interactive (windowed) Excel
@@ -134,12 +161,14 @@ def _reap_prior_orphans() -> None:
     for pf in candidates:
         m = re.search(r"_(\d+)\.pid$", os.path.basename(pf))
         owner_pid = int(m.group(1)) if m and f"_{role}_" in os.path.basename(pf) else None
-        if owner_pid == os.getpid():
-            continue
-        if owner_pid is not None and _pid_alive(owner_pid):
+        # A file bearing OUR pid cannot have been written by this run (reap
+        # happens before the first spawn): it's either a revival (our prior
+        # Excel is dead/wedged — reap it) or PID reuse onto us from a dead
+        # server (its Excel is an orphan — reap it). Never skip.
+        if owner_pid is not None and owner_pid != os.getpid() and _owner_is_live_server(owner_pid):
             logger.info(
-                "Pidfile %s owned by live server pid=%s — leaving its Excel alone",
-                pf, owner_pid,
+                "Pidfile %s owned by live wind_excel_mcp server pid=%s — "
+                "leaving its Excel alone", pf, owner_pid,
             )
             continue
         try:
@@ -207,6 +236,9 @@ class ExcelSession:
         self._workbook: Optional[xw.Book] = None
         self._scratch_sht: Optional[xw.Sheet] = None
         self._mu = threading.RLock()  # serialize formula writes
+        # Thread that created the COM objects (STA-bound). shutdown_session
+        # routes the teardown back to this thread.
+        self._owner_thread: Optional[int] = None
 
     # ──────────────────────────────────────────────────────────────────────
     # Public API
@@ -293,6 +325,7 @@ class ExcelSession:
             logger.debug("Scratch sheet delete failed (continuing): %s", e)
 
         if self._we_spawned and self.app is not None:
+            excel_pid = getattr(self.app, "pid", None)
             # We own this Excel process — close all books (no prompts) and quit.
             try:
                 self.app.api.DisplayAlerts = False
@@ -307,12 +340,27 @@ class ExcelSession:
                 self.app.quit()
             except Exception as e:
                 logger.debug("App quit failed (continuing): %s", e)
-            # Our Excel is gone (or going) — drop the orphan record so a
-            # future instance can't act on a recycled PID.
-            try:
-                os.remove(_orphan_pid_file())
-            except Exception:
-                pass
+            # Drop the orphan record ONLY once the Excel process is actually
+            # gone. If quit failed (e.g. COM teardown ran on the wrong thread
+            # or Excel is wedged), the pidfile must SURVIVE — it's the only
+            # record the next instance's reaper has.
+            if excel_pid is not None:
+                gone = False
+                for _ in range(20):  # up to ~5s for Excel to exit
+                    if not _pid_alive(excel_pid):
+                        gone = True
+                        break
+                    time.sleep(0.25)
+                if gone:
+                    try:
+                        os.remove(_orphan_pid_file())
+                    except Exception:
+                        pass
+                else:
+                    logger.warning(
+                        "Spawned Excel pid=%s still alive after quit — keeping "
+                        "pidfile so a future instance can reap it", excel_pid,
+                    )
         # If we attached, leave the user's Excel + workbook entirely alone.
 
         self.app = None
@@ -363,6 +411,7 @@ class ExcelSession:
 
     def _connect(self) -> None:
         """First-time connect: attach or spawn, ensure Wind, create scratch."""
+        self._owner_thread = threading.get_ident()
         self._attach_or_spawn()
         self._ensure_wind_loaded()
         self._ensure_scratch_book()
@@ -638,26 +687,53 @@ def get_session() -> ExcelSession:
 def shutdown_session() -> None:
     """Best-effort shutdown of the singleton.
 
-    The COM objects live on the dedicated excel-com worker thread
-    (core/com_executor.py); quitting them from the atexit (main) thread
-    would cross COM apartments. Route through the executor when possible,
-    falling back to a direct call (e.g. executor already shut down).
+    The COM objects are STA-bound to the thread that created them
+    (`ExcelSession._owner_thread`) — the excel-com worker for the server,
+    the main thread for scripts that call handlers directly (smoke_test).
+    Route the teardown back to that thread; a cross-apartment direct call
+    only happens as a last resort (its COM failures are swallowed, and
+    shutdown() keeps the pidfile when Excel didn't actually exit).
     """
     inst = ExcelSession._instance
     if inst is None:
         return
+    owner = inst._owner_thread
+    if owner is None or owner == threading.get_ident():
+        inst.shutdown()
+        return
     try:
-        from .com_executor import EXCEL_EXECUTOR
-        EXCEL_EXECUTOR.submit(inst.shutdown).result(timeout=20)
-    except Exception:
-        try:
-            inst.shutdown()
-        except Exception as e:
-            logger.debug("Direct shutdown fallback failed: %s", e)
+        from .com_executor import EXCEL_EXECUTOR, worker_thread_ident
+        if worker_thread_ident() == owner:
+            try:
+                EXCEL_EXECUTOR.submit(inst.shutdown).result(timeout=30)
+                return
+            except TimeoutError:
+                # Worker is still running the shutdown — do NOT start a
+                # second concurrent teardown on this thread.
+                logger.warning("Excel shutdown still running on worker after 30s")
+                return
+            except RuntimeError:
+                pass  # executor already shut down — fall through
+    except Exception as e:
+        logger.debug("Executor shutdown routing failed: %s", e)
+    try:
+        inst.shutdown()  # cross-apartment last resort
+    except Exception as e:
+        logger.debug("Direct shutdown fallback failed: %s", e)
 
 
-# Register cleanup on process exit so the scratch sheet is removed even
-# when the MCP server is killed by Claude Code disconnect, Ctrl+C, or
-# SIGTERM. atexit handlers run on normal exit + most signal-driven exits.
+# Register cleanup on process exit so the hidden Excel is quit and the
+# scratch sheet removed. NOT via atexit: concurrent.futures registers its
+# _python_exit hook through threading._register_atexit, and CPython runs
+# those (joining the excel-com worker) BEFORE module atexit callbacks — by
+# atexit time the executor is unusable (submit raises RuntimeError) and a
+# main-thread COM teardown is cross-apartment. threading._register_atexit
+# callbacks run in REVERSE registration order, so importing
+# concurrent.futures.thread FIRST and registering ours SECOND guarantees
+# shutdown_session runs while the worker is still alive.
 import atexit
-atexit.register(shutdown_session)
+import concurrent.futures.thread  # noqa: F401  (registers _python_exit first)
+if hasattr(threading, "_register_atexit"):
+    threading._register_atexit(shutdown_session)
+else:  # very old Python — fall back to plain atexit
+    atexit.register(shutdown_session)

@@ -149,29 +149,37 @@ def save_result(qid: str, result) -> tuple[str, list, list | None]:
     would diff against outdated golden rows. Columns come from the
     in-memory DataFrame, never from a file on disk.
     """
-    for ext in (".parquet", ".csv", ".json"):
-        try:
-            (GOLDEN / f"{qid}{ext}").unlink()
-        except FileNotFoundError:
-            pass
+    def _unlink_variants():
+        for ext in (".parquet", ".csv", ".json"):
+            try:
+                (GOLDEN / f"{qid}{ext}").unlink()
+            except FileNotFoundError:
+                pass
+
     if isinstance(result, list) and result and isinstance(result[0], dict):
+        # Write to a temp name FIRST so a failed conversion/write (e.g.
+        # pyarrow ArrowInvalid on a mixed float/str column) can't destroy
+        # the previous baseline.
         df = pd.DataFrame(result)
-        df.to_parquet(GOLDEN / f"{qid}.parquet", index=False)
+        tmp = GOLDEN / f"{qid}.parquet.tmp"
+        df.to_parquet(tmp, index=False)
+        _unlink_variants()
+        tmp.rename(GOLDEN / f"{qid}.parquet")
         df.to_csv(GOLDEN / f"{qid}.csv", index=False, encoding="utf-8-sig")
         return f"DataFrame {df.shape}", list(df.shape), list(df.columns)
-    elif isinstance(result, list):
-        (GOLDEN / f"{qid}.json").write_text(
-            json.dumps(result, default=str, indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
-        return f"list[{len(result)}]", [len(result)], None
+
+    # json paths: serialize first (so a failure can't destroy the old
+    # baseline), then swap.
+    if isinstance(result, list):
+        payload = json.dumps(result, default=str, indent=2, ensure_ascii=False)
+        desc, shape = f"list[{len(result)}]", [len(result)]
     else:
-        (GOLDEN / f"{qid}.json").write_text(
-            json.dumps({"value": result}, default=str, indent=2,
-                       ensure_ascii=False),
-            encoding="utf-8",
-        )
-        return "scalar", [1], None
+        payload = json.dumps({"value": result}, default=str, indent=2,
+                             ensure_ascii=False)
+        desc, shape = "scalar", [1]
+    _unlink_variants()
+    (GOLDEN / f"{qid}.json").write_text(payload, encoding="utf-8")
+    return desc, shape, None
 
 
 def main():

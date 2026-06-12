@@ -142,20 +142,27 @@ def handle_dynamic_screen(params: DynamicScreenInput) -> list[dict]:
             rows = [r for r in rows if pred(r)]
 
     if params.rank_by:
-        # Rank numeric values only; rows whose rank field is None or
-        # non-numeric go LAST regardless of sort direction (a single
-        # reverse= on a (is_none, value) tuple key would put them first
-        # when descending, and mixed str/float keys raise TypeError).
-        def _rank_val(r: dict) -> float | None:
+        # Sort numeric values first, then strings (each group internally
+        # sorted, honoring rank_descending), then None/other LAST regardless
+        # of direction. Two separate groups because mixed str/float keys
+        # raise TypeError, and a single reverse= on a (is_none, value) tuple
+        # key would put None rows FIRST when descending. Strings still sort
+        # (lexically) so rank_by on a text field (sec_name, industry_sw)
+        # keeps working.
+        def _group(r: dict):
             v = r.get(params.rank_by)
             if isinstance(v, (int, float)) and not isinstance(v, bool):
-                return v
-            return None
+                return 0
+            if isinstance(v, str):
+                return 1
+            return 2
 
-        ranked = [r for r in rows if _rank_val(r) is not None]
-        unranked = [r for r in rows if _rank_val(r) is None]
-        ranked.sort(key=_rank_val, reverse=params.rank_descending)
-        rows = ranked + unranked
+        nums = [r for r in rows if _group(r) == 0]
+        strs = [r for r in rows if _group(r) == 1]
+        rest = [r for r in rows if _group(r) == 2]
+        nums.sort(key=lambda r: r.get(params.rank_by), reverse=params.rank_descending)
+        strs.sort(key=lambda r: r.get(params.rank_by), reverse=params.rank_descending)
+        rows = nums + strs + rest
 
     if params.top_n is not None:
         rows = rows[: params.top_n]

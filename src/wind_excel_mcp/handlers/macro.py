@@ -187,7 +187,15 @@ def _resolve_date_macros(begin: str, end: str) -> tuple[str, str]:
     later with an opaque "cannot parse date".
     """
     from datetime import timedelta
-    today = datetime.now().date()
+    # EDB observations are China-stamped; resolve "today" on the Shanghai
+    # clock. A machine clock behind Shanghai (e.g. SF) would otherwise set
+    # the empty-end bound to yesterday-in-China and the new client-side
+    # trim would silently drop the newest observation.
+    try:
+        from zoneinfo import ZoneInfo
+        today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    except Exception:
+        today = datetime.now().date()
 
     def unsupported(s: str) -> ValueError:
         return ValueError(

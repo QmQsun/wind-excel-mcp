@@ -28,7 +28,13 @@ from typing import Any, Callable, TypeVar
 T = TypeVar("T")
 
 
+_WORKER_IDENT: int | None = None
+
+
 def _init_com() -> None:
+    global _WORKER_IDENT
+    import threading
+    _WORKER_IDENT = threading.get_ident()
     try:
         import pythoncom
         pythoncom.CoInitialize()
@@ -36,6 +42,14 @@ def _init_com() -> None:
         pass  # pywin32 absent / already initialized — xlwings copes
 
 
+def worker_thread_ident() -> int | None:
+    """Thread ident of the COM worker (None until its first task ran)."""
+    return _WORKER_IDENT
+
+
+# Known limitation: the worker is non-daemon, so an interpreter exit that
+# lands mid-Excel-call waits for that call to finish (bounded by the formula
+# timeouts, <=120s). Acceptable; a custom daemon executor isn't worth it.
 EXCEL_EXECUTOR = ThreadPoolExecutor(
     max_workers=1, thread_name_prefix="excel-com", initializer=_init_com
 )

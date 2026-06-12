@@ -87,6 +87,19 @@ def test_screen_mixed_str_float_rank_does_not_crash(monkeypatch):
     assert [r["code"] for r in out] == ["C", "B", "A"]  # string ranks last
 
 
+def test_screen_all_string_column_still_sorts(monkeypatch):
+    rows = [
+        {"code": "B", "pe": "beta"},
+        {"code": "A", "pe": "alpha"},
+        {"code": "C", "pe": "gamma"},
+    ]
+    out = _screen(monkeypatch, rows, rank_by="pe", rank_descending=False)
+    assert [r["code"] for r in out] == ["A", "B", "C"]
+    out = _screen(monkeypatch, rows, rank_by="pe", rank_descending=False,
+                  top_n=2)
+    assert [r["code"] for r in out] == ["A", "B"]
+
+
 def test_screen_negative_top_n_rejected():
     with pytest.raises(ValidationError):
         DynamicScreenInput(
@@ -257,6 +270,14 @@ def test_stock_connect_rejects_macro_begin_date():
         ))
 
 
+def test_stock_connect_schema_default_is_not_poison():
+    # A client echoing the advertised default back must not trigger the
+    # macro rejection — the default is now "" (empty = last trading day).
+    assert StockConnectInput(codes="0700.HK").begin_date == ""
+    schema = StockConnectInput.model_json_schema()
+    assert schema["properties"]["begin_date"]["default"] == ""
+
+
 # ──────────────────────────────────────────────────────────────────────────────
 # utils.default_trade_date
 # ──────────────────────────────────────────────────────────────────────────────
@@ -268,3 +289,38 @@ def test_default_trade_date_shape_and_weekday():
         assert len(d) == 8 and d.isdigit()
         from datetime import datetime
         assert datetime.strptime(d, "%Y%m%d").weekday() < 5
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# shutdown ordering: threading._register_atexit callbacks must run while the
+# executor worker is still alive (plain atexit runs AFTER the worker is
+# joined — the bug class found in round-2 verification)
+# ──────────────────────────────────────────────────────────────────────────────
+
+
+def test_threading_register_atexit_runs_before_executor_join(tmp_path):
+    import subprocess
+    import sys
+    import textwrap
+
+    script = tmp_path / "ordering.py"
+    script.write_text(textwrap.dedent("""
+        import threading
+        import concurrent.futures.thread  # registers _python_exit FIRST
+        from concurrent.futures import ThreadPoolExecutor
+
+        ex = ThreadPoolExecutor(max_workers=1)
+        ex.submit(lambda: None).result()
+
+        def shutdown():
+            try:
+                ex.submit(lambda: print("WORKER_OK", flush=True)).result(10)
+            except Exception as e:
+                print("WORKER_FAIL", type(e).__name__, flush=True)
+
+        threading._register_atexit(shutdown)
+    """), encoding="utf-8")
+    out = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True, timeout=60,
+    )
+    assert "WORKER_OK" in out.stdout, out.stdout + out.stderr
