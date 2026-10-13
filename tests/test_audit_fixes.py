@@ -321,6 +321,9 @@ def test_threading_register_atexit_runs_before_executor_join(tmp_path):
         threading._register_atexit(shutdown)
     """), encoding="utf-8")
     out = subprocess.run(
-        [sys.executable, str(script)], capture_output=True, text=True, timeout=60,
+        # stdin=DEVNULL: inheriting pytest's captured stdin intermittently
+        # fails to duplicate on Windows (OSError 50, "request is not supported")
+        [sys.executable, str(script)], stdin=subprocess.DEVNULL,
+        capture_output=True, text=True, timeout=60,
     )
     assert "WORKER_OK" in out.stdout, out.stdout + out.stderr

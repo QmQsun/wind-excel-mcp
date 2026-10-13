@@ -252,6 +252,32 @@ async def wind_portfolio_series(params: PortfolioSeriesInput) -> str:
     return format_response(data, params.response_format.value)
 
 
+def _use_selector_loop() -> None:
+    """Serve on the selector event loop, not Windows' default Proactor.
+
+    When AcceptEx fails, the Proactor loop CLOSES the listening socket and
+    never retries (CPython proactor_events.py `_start_serving`: on OSError it
+    logs 'Accept failed on a socket' then `sock.close()`). Observed in
+    production 2026-10-14: one `WinError 64` left the process alive with port
+    8082 dead, so Task Scheduler's restart-on-crash never fired and every
+    client got ECONNREFUSED until a manual restart. The selector loop re-raises
+    instead (logged and ignored) and keeps accepting — verified by injecting
+    the same OSError into both loops. Only the listening side needs this;
+    stdio keeps the default.
+
+    The policy API is deprecated in 3.14 and removed in 3.16 — revisit then
+    (3.16 equivalent: pass `loop_factory` to the runner).
+    """
+    if sys.platform != "win32":
+        return
+    import asyncio
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+    logger.info("Event loop: selector (Proactor drops its listener on accept errors)")
+
+
 def main():
     if "--http" in sys.argv or "--sse" in sys.argv:
         host = "127.0.0.1"  # loopback only — no LAN exposure / firewall prompt
@@ -264,6 +290,7 @@ def main():
         transport = "streamable-http" if "--http" in sys.argv else "sse"
         mcp.settings.host = host
         mcp.settings.port = port
+        _use_selector_loop()
         mcp.run(transport=transport)
     else:
         mcp.run(transport="stdio")
