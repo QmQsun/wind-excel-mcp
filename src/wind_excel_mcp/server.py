@@ -272,9 +272,18 @@ def _use_selector_loop() -> None:
         return
     import asyncio
     import warnings
+    policy = getattr(asyncio, "WindowsSelectorEventLoopPolicy", None)
+    if policy is None or not hasattr(asyncio, "set_event_loop_policy"):
+        # Python >= 3.16 removed the policy API. Degrade to the default loop
+        # (the old accept-error exposure) rather than refusing to start.
+        logger.warning(
+            "Event loop: policy API unavailable on %s — running on the default "
+            "loop; port it to loop_factory", sys.version.split()[0],
+        )
+        return
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", DeprecationWarning)
-        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+        asyncio.set_event_loop_policy(policy())
     logger.info("Event loop: selector (Proactor drops its listener on accept errors)")
 
 
