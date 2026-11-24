@@ -18,8 +18,8 @@ logger = logging.getLogger(__name__)
 # Examples: 600030.SH, 000001.SZ, AAPL.O, 00700.HK, SPX.GI, GC.CMX
 _WIND_CODE_RE = re.compile(r"^[A-Za-z0-9_]+\.[A-Za-z]{1,4}$")
 
-# EDB macro indicator pattern: M + digits
-_EDB_CODE_RE = re.compile(r"^M\d+$")
+# EDB indicator pattern: M (macro) or S (industry DB, e.g. S0031550 BDI) + digits
+_EDB_CODE_RE = re.compile(r"^[MS]\d+$")
 
 # Sector code pattern: a + digits (Wind sector IDs)
 _SECTOR_CODE_RE = re.compile(r"^[a-z]\d+$")
@@ -95,7 +95,7 @@ def validate_edb_codes(codes: str | list[str]) -> list[str]:
     if not valid:
         raise ValueError(
             f"No valid EDB codes provided. Invalid: {invalid}. "
-            f"Expected format: M followed by digits (e.g. M5567877)"
+            f"Expected format: M or S followed by digits (e.g. M5567877, S0031550)"
         )
     return valid
 

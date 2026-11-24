@@ -327,3 +327,19 @@ def test_threading_register_atexit_runs_before_executor_join(tmp_path):
         capture_output=True, text=True, timeout=60,
     )
     assert "WORKER_OK" in out.stdout, out.stdout + out.stderr
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# EDB code format: M (macro) and S (industry DB) prefixes
+# ──────────────────────────────────────────────────────────────────────────────
+
+
+def test_edb_codes_accept_m_and_s_prefixes():
+    from wind_excel_mcp.core.validators import validate_edb_codes
+    assert validate_edb_codes("M5567876,S0031550") == ["M5567876", "S0031550"]
+
+
+def test_edb_codes_reject_other_formats():
+    from wind_excel_mcp.core.validators import validate_edb_codes
+    with pytest.raises(ValueError, match="M or S followed by digits"):
+        validate_edb_codes("X123,600519.SH,S")
