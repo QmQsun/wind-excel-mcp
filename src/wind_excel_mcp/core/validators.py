@@ -18,8 +18,11 @@ logger = logging.getLogger(__name__)
 # Examples: 600030.SH, 000001.SZ, AAPL.O, 00700.HK, SPX.GI, GC.CMX
 _WIND_CODE_RE = re.compile(r"^[A-Za-z0-9_]+\.[A-Za-z]{1,4}$")
 
-# EDB indicator pattern: M (macro) or S (industry DB, e.g. S0031550 BDI) + digits
-_EDB_CODE_RE = re.compile(r"^[MS]\d+$")
+# EDB indicator ID: one letter + 7 digits. M (macro) and S (industry, e.g.
+# S0031550 BDI) are the classic prefixes; newer indicators use other letters
+# (A, B, D, L, O, P, R, V, W, X seen 2026-11-24). iFinD EDB IDs are letter +
+# 9 digits and must NOT pass.
+_EDB_CODE_RE = re.compile(r"^[A-Z]\d{7}$")
 
 # Sector code pattern: a + digits (Wind sector IDs)
 _SECTOR_CODE_RE = re.compile(r"^[a-z]\d+$")
@@ -76,26 +79,28 @@ def validate_wind_codes(codes: str | list[str]) -> list[str]:
 
 
 def validate_edb_codes(codes: str | list[str]) -> list[str]:
-    """Validate EDB macro indicator codes (M + digits)."""
+    """Validate Wind EDB indicator IDs (one letter + 7 digits), uppercased.
+
+    Any malformed code fails the whole call, naming the bad ones. Dropping
+    them silently returned fewer columns than requested with no hint why.
+    """
     if isinstance(codes, str):
         codes = [c.strip() for c in codes.split(",") if c.strip()]
 
     valid = []
     invalid = []
     for code in codes:
-        code = code.strip()
+        code = code.strip().upper()
         if _EDB_CODE_RE.match(code):
             valid.append(code)
         else:
             invalid.append(code)
 
-    if invalid:
-        logger.warning(f"Invalid EDB codes filtered out: {invalid}")
-
-    if not valid:
+    if invalid or not valid:
         raise ValueError(
-            f"No valid EDB codes provided. Invalid: {invalid}. "
-            f"Expected format: M or S followed by digits (e.g. M5567877, S0031550)"
+            f"Invalid EDB codes: {invalid or codes}. Expected a Wind EDB "
+            f"indicator ID: one letter + 7 digits (e.g. M5567877, S0031550, "
+            f"P2585117), as shown in the 指标ID column of the Wind terminal's EDB."
         )
     return valid
 

@@ -339,7 +339,23 @@ def test_edb_codes_accept_m_and_s_prefixes():
     assert validate_edb_codes("M5567876,S0031550") == ["M5567876", "S0031550"]
 
 
-def test_edb_codes_reject_other_formats():
+def test_edb_codes_accept_any_letter_prefix():
+    # Newer Wind EDB IDs use other first letters (seen live 2026-11-24)
     from wind_excel_mcp.core.validators import validate_edb_codes
-    with pytest.raises(ValueError, match="M or S followed by digits"):
-        validate_edb_codes("X123,600519.SH,S")
+    codes = ["P2585117", "X0679400", "a3446729", "W0432673"]
+    assert validate_edb_codes(codes) == ["P2585117", "X0679400", "A3446729", "W0432673"]
+
+
+def test_edb_codes_reject_malformed_and_name_them():
+    from wind_excel_mcp.core.validators import validate_edb_codes
+    # iFinD-style 9-digit IDs, short codes and equity tickers are all rejected
+    for bad in ("S002808967", "X123", "600519.SH", "S"):
+        with pytest.raises(ValueError, match=r"one letter \+ 7 digits"):
+            validate_edb_codes(bad)
+
+
+def test_edb_codes_mixed_valid_and_invalid_fail_loudly():
+    # Previously the bad code was dropped silently and fewer columns came back
+    from wind_excel_mcp.core.validators import validate_edb_codes
+    with pytest.raises(ValueError, match="S0031550X"):
+        validate_edb_codes("S0031550,S0031550X")

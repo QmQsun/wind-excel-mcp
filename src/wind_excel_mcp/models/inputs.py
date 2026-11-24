@@ -132,7 +132,7 @@ class MacroInput(BaseModel):
     codes: str | list[str] = Field(
         ...,
         description=(
-            "EDB indicator codes, M (macro) or S (industry) + digits. e.g. "
+            "Wind EDB indicator IDs: one letter + 7 digits, as in the 指标ID column of the Wind terminal EDB. e.g. "
             "'M5567877' (China CPI YoY), 'S0031550' (BDI). "
             "Use Wind terminal's EDB browser or code generator to find codes."
         ),
