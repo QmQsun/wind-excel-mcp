@@ -130,7 +130,7 @@ async def main():
                     "names": "中国:GDP:现价:当季值", "units": "亿元", "freqs": 5,
                     "response_format": "json"}, timeout=120)
                 try:
-                    rows = json.loads(text)
+                    rows = json.loads(text)["data"]
                     n = len(rows) if isinstance(rows, list) else -1
                 except Exception:
                     n = text.count('"date"')
@@ -150,17 +150,19 @@ async def main():
             except Exception as e:
                 record("macro begin_date=-3Q resolves", False, repr(e))
 
-            # 6b. macro without name metadata: must be a CLEAR error now,
-            #     not a silent empty list
+            # 6b. macro without names: Wind resolves the catalog name itself
             try:
                 res, text, dt = await call(s, "wind_get_macro", {
-                    "codes": "M5567876", "begin_date": "-1Y",
+                    "codes": "M5567876,Z9999999", "begin_date": "-1Y",
                     "response_format": "json"}, timeout=120)
-                ok = res.isError and "names=" in text
-                record("macro all-failed surfaces error+hint", ok,
-                       f"{dt:.1f}s {text[:160]}")
+                rep = json.loads(text)["codes"]
+                ok = (rep["M5567876"]["status"] == "ok"
+                      and rep["M5567876"]["name"] == "中国:GDP:现价:当季值"
+                      and rep["Z9999999"]["status"] == "no_permission")
+                record("macro per-code report + resolved name", ok,
+                       f"{dt:.1f}s {rep['M5567876']['name']} / {rep['Z9999999']['status']}")
             except Exception as e:
-                record("macro all-failed surfaces error+hint", False, repr(e))
+                record("macro per-code report + resolved name", False, repr(e))
 
             # 7. isError propagation: WEQS must come back isError=True
             try:

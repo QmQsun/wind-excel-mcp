@@ -22,6 +22,7 @@ for the reverse-engineering trail.
 from __future__ import annotations
 
 import logging
+import time
 from datetime import date, datetime
 from typing import Any
 
@@ -29,6 +30,7 @@ from ..core.edb_codec import _yyyymmdd, encode_edb_comment
 from ..core.exceptions import FormulaError
 from ..core.excel_app import get_session
 from ..core.formula import evaluate_edb_spill, _serialized
+from ..formatters import format_response
 from ..core.validators import validate_edb_codes, validate_date_range
 from ..models.inputs import MacroInput
 
@@ -67,8 +69,76 @@ def _per_code_arg(value, n: int, default=None):
     return [value] * n
 
 
+# Wind's reply when the account-wide EDB usage quota is exhausted. The quota
+# is shared by every session and the user's own terminal, and once hit it
+# blocks ALL codes for a day or more (2026-09-26: ~2,400 probes -> 2 days).
+_QUOTA_MARK = "使用量已超限"
+
+# A bare "Error!" in the formula cell: the Excel instance itself is broken.
+_INSTANCE_BROKEN = "Error!"
+
+
+def _classify_error(msg: str) -> str:
+    if _QUOTA_MARK in msg:
+        return "quota"
+    if "无此数据权限" in msg or "无权限" in msg:
+        # Wind gives this same text for codes that do not exist.
+        return "no_permission"
+    if "Parse data error" in msg:
+        return "parse_error"
+    if _INSTANCE_BROKEN in msg:
+        return "excel_error"
+    return "error"
+
+
+def _fetch_one(blob: str, code: str, sess):
+    """One =edb() evaluation with the two recoverable failures retried.
+
+    - 'Parse data error' is transient (identical blob fails, then succeeds
+      seconds later; verified 2026-06-12): retry up to 2x.
+    - A bare 'Error!' in the formula cell with nothing beside it means the
+      Excel instance itself is broken (same codes work in a fresh instance;
+      seen 2026-10-15): rebuild the session once and retry.
+    Returns (metadata, data, session) — the session may have been replaced.
+    """
+    rebuilt = False
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            metadata, data = evaluate_edb_spill(
+                blob,
+                address="A1",
+                expected_rows=_MAX_EDB_ROWS,
+                clear_before=True,
+                session=sess,
+            )
+            return metadata, data, sess
+        except Exception as e:
+            msg = str(e)
+            if "Parse data error" in msg and attempt < 3:
+                logger.warning("EDB %s attempt %d hit transient parse error — "
+                               "retrying", code, attempt)
+                time.sleep(1.0)
+                continue
+            if _INSTANCE_BROKEN in msg and not rebuilt:
+                logger.warning("EDB %s: formula cell shows 'Error!' — "
+                               "rebuilding the Excel session", code)
+                rebuilt = True
+                sess.shutdown()
+                sess = get_session()
+                continue
+            raise
+
+
 @_serialized
-def handle_macro(params: MacroInput) -> list[dict]:
+def handle_macro(params: MacroInput) -> dict:
+    """Fetch EDB series. Returns {"data": rows, "codes": per-code report}.
+
+    "data" is the date-indexed table (one column per code). "codes" says, for
+    EVERY requested code, whether it worked and what Wind called it — a failed
+    code used to be an all-null column with nothing to tell it from "no data".
+    """
     # ── normalize inputs ──────────────────────────────────────────────
     codes = validate_edb_codes(params.codes)
     validate_date_range(params.begin_date, params.end_date)
@@ -97,55 +167,52 @@ def handle_macro(params: MacroInput) -> list[dict]:
     sess = get_session()
 
     per_code_series: dict[str, dict[str, float]] = {}
-    metadata_by_code: dict[str, dict[str, str]] = {}
+    report: dict[str, dict[str, Any]] = {}
+    quota_hit = False
 
     for i, code in enumerate(codes):
-        # Wind's WDF.dll parser requires a non-empty 'name' field on the metric.
-        # If the caller didn't provide one, use the code itself as a stub — this
-        # is enough to clear "error:Parse data error" for licensed indicators.
-        name_for_blob = names[i] or code
-        unit_for_blob = units[i] or ""
-        freq_for_blob = int(freqs[i] or 0)
+        info: dict[str, Any] = {
+            "status": "ok", "name": None, "unit": None, "source": None,
+            "rows": 0, "first_date": None, "last_date": None, "error": None,
+        }
+        report[code] = info
+        per_code_series[code] = {}
 
-        try:
-            blob = encode_edb_comment(
-                code, begin_resolved, end_resolved,
-                name=name_for_blob, unit=unit_for_blob, freq=freq_for_blob,
-            )
-            # WDF.dll's 'error:Parse data error' is TRANSIENT: live sequences
-            # on 2026-06-12 showed the identical blob failing once and then
-            # succeeding seconds later (and vice versa). Retry up to 2x.
-            for attempt in (1, 2, 3):
-                try:
-                    metadata, data = evaluate_edb_spill(
-                        blob,
-                        address="A1",
-                        expected_rows=_MAX_EDB_ROWS,
-                        clear_before=True,
-                        session=sess,
-                    )
-                    break
-                except Exception as e:
-                    if attempt < 3 and "Parse data error" in str(e):
-                        logger.warning(
-                            "EDB %s attempt %d hit transient parse error — "
-                            "retrying", code, attempt,
-                        )
-                        import time
-                        time.sleep(1.0)
-                        continue
-                    raise
-        except Exception as e:
-            logger.warning("EDB %s failed: %s", code, e)
-            per_code_series[code] = {}
-            metadata_by_code[code] = {"error": str(e)}
+        if quota_hit:
+            # Every further =edb() would be refused and may extend the block.
+            info["status"] = "skipped"
+            info["error"] = "not requested: EDB usage quota hit earlier in this call"
             continue
 
-        if len(data) >= _MAX_EDB_ROWS - 1 - 5:  # box full ⇒ likely clipped
-            logger.warning(
-                "EDB %s spill filled the %d-row read box — series may be "
-                "truncated.", code, _MAX_EDB_ROWS
+        try:
+            # Without a caller-supplied name, let Wind resolve the catalog
+            # name itself (rtName). Some indicators (M5567876, M0017142)
+            # answer 'Parse data error' to a name=code stub otherwise, and
+            # this also returns the real 指标名称 instead of echoing ours.
+            blob = encode_edb_comment(
+                code, begin_resolved, end_resolved,
+                name=names[i] or code, unit=units[i] or "",
+                freq=int(freqs[i] or 0), rt_name=not names[i],
             )
+            metadata, data, sess = _fetch_one(blob, code, sess)
+        except Exception as e:
+            msg = str(e)
+            info["status"] = _classify_error(msg)
+            info["error"] = msg
+            logger.warning("EDB %s failed (%s): %s", code, info["status"], msg)
+            if info["status"] == "quota":
+                quota_hit = True
+            continue
+
+        logger.info("EDB %s metadata: %s", code, metadata)
+        name = metadata.get("指标名称") or None
+        info["name"] = None if name == code else name
+        info["unit"] = metadata.get("单位") or None
+        info["source"] = metadata.get("来源") or None
+
+        if len(data) >= _MAX_EDB_ROWS - 1 - 5:  # box full ⇒ likely clipped
+            info["error"] = f"series may be truncated at {_MAX_EDB_ROWS} rows"
+            logger.warning("EDB %s spill filled the %d-row read box", code, _MAX_EDB_ROWS)
 
         series: dict[str, float] = {}
         for (d, v) in data:
@@ -156,48 +223,69 @@ def handle_macro(params: MacroInput) -> list[dict]:
             except (TypeError, ValueError):
                 logger.warning("EDB %s: non-numeric value %r at %r skipped",
                                code, v, d)
-        logger.info("EDB %s metadata: %s", code, metadata)
-        metadata_by_code[code] = metadata
-        per_code_series[code] = series
+        if not series:
+            # Wind answered without an error but with no observations at all.
+            info["status"] = "empty"
+            info["error"] = "Wind returned no observations for this code"
+            continue
 
-    # Every code failed → surface it. Returning [] looks like "no data in
-    # the window" while the real cause (often Wind's 'error:Parse data
-    # error') stays buried in server logs. Verified live 2026-06-12: some
-    # indicators (e.g. M5567876) REQUIRE the catalog name/freq metadata —
-    # the name=code stub is not always enough.
-    errors = {c: metadata_by_code.get(c, {}).get("error") for c in codes}
-    if codes and all(errors.values()):
-        detail = "; ".join(f"{c}: {e}" for c, e in errors.items())
-        raise FormulaError(
-            "=edb()",
-            f"all requested EDB codes failed — {detail}. If the error is "
-            "'Parse data error', pass the indicator's catalog metadata: "
-            "names= (Chinese catalog name, e.g. '中国:GDP:现价:当季值') and "
-            "freqs= (5=quarterly, 4=monthly, 3=weekly, 2=daily).",
+        # Wind ignores obsFrom/obsTo and returns the full history, so the
+        # requested window is enforced here.
+        in_window = {
+            d: v for d, v in series.items()
+            if (not begin_iso or d >= begin_iso) and (not end_iso or d <= end_iso)
+        }
+        per_code_series[code] = in_window
+        info["rows"] = len(in_window)
+        if in_window:
+            info["first_date"], info["last_date"] = min(in_window), max(in_window)
+        else:
+            info["error"] = (
+                f"no observations in the requested window; series spans "
+                f"{min(series)} to {max(series)}"
+            )
+
+    # Nothing usable at all → raise, with the per-code reasons.
+    if all(r["status"] != "ok" for r in report.values()):
+        detail = "; ".join(f"{c}: [{r['status']}] {r['error']}" for c, r in report.items())
+        hint = (
+            " QUOTA: the account-wide EDB usage limit is exhausted; it is shared "
+            "with the Wind terminal and other sessions and resets on Wind's side "
+            "(took ~2 days on 2026-09-26). Stop sending EDB requests."
+            if quota_hit else
+            " Note Wind reports a code that does not exist as '无此数据权限' too."
         )
+        raise FormulaError("=edb()", f"no EDB code returned data — {detail}.{hint}")
 
-    # ── merge per-code series by date into wind-mcp's row schema ────────
+    # ── merge per-code series by date (ascending) ───────────────────────
     all_dates: set[str] = set()
     for series in per_code_series.values():
-        all_dates.update(series.keys())
+        all_dates.update(series)
+    rows = [
+        {"date": d, **{c: per_code_series[c].get(d) for c in codes}}
+        for d in sorted(all_dates)
+    ]
+    return {"data": rows, "codes": report}
 
-    # Sort ascending (wind-mcp's golden has ascending dates) and trim to the
-    # requested window — Wind's EDB writer ignores obsFrom/obsTo and returns
-    # the full history, so the window must be enforced client-side.
-    sorted_dates = sorted(all_dates)
-    rows: list[dict] = []
-    for d in sorted_dates:
-        if begin_iso and d < begin_iso:
-            continue
-        if end_iso and d > end_iso:
-            continue
-        row_dict: dict[str, Any] = {"date": d}
-        for code in codes:
-            row_dict[code] = per_code_series.get(code, {}).get(d)
-        rows.append(row_dict)
 
-    return rows
-
+def format_macro_result(result: dict, fmt: str) -> str:
+    """JSON: the result dict as is. Markdown: data table + per-code report."""
+    if fmt == "json":
+        return format_response(result, "json")
+    report_rows = [
+        {
+            "code": code, "status": r["status"], "name": r["name"],
+            "unit": r["unit"], "source": r["source"], "rows": r["rows"],
+            "range": f"{r['first_date']} ~ {r['last_date']}" if r["first_date"] else None,
+            "note": r["error"],
+        }
+        for code, r in result["codes"].items()
+    ]
+    return (
+        format_response(result["data"], fmt)
+        + "\n\n"
+        + format_response(report_rows, fmt)
+    )
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Date macro resolution (subset — enough for typical EDB usage)

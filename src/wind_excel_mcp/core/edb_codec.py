@@ -64,6 +64,7 @@ def build_payload(
     default_language: str = "cn",
     key: str | None = None,
     indicator_begin_date: str = "19700101",
+    rt_name: bool = False,
 ) -> dict:
     """Build the EDB query JSON dict.
 
@@ -72,6 +73,9 @@ def build_payload(
     pulls this from Wind's catalog; we default to "19700101" which is
     earlier than any real Wind EDB indicator). Putting a future date here
     triggers `error:Parse data error` from WDF.dll.
+
+    `rt_name=True` asks Wind to resolve the indicator's catalog name itself
+    (metric.rtName + exportConfig.infoKeepUpdate=1), so `name` can be a stub.
     """
     begin = _yyyymmdd(begin_date) if begin_date else ""
     end = _yyyymmdd(end_date) if end_date else ""
@@ -82,7 +86,7 @@ def build_payload(
             "blankValue": "0",
             "defaultLanguage": default_language,
             "displayMode": display_mode,
-            "infoKeepUpdate": 0,
+            "infoKeepUpdate": 1 if rt_name else 0,
             "isAsc": is_asc,
             "isHideBlank": True,
             "useLunar": False,
@@ -116,7 +120,7 @@ def build_payload(
                 "name": name or code,
                 "parentId": 0,
                 "restore": False,
-                "rtName": False,
+                "rtName": rt_name,
                 "unit": unit,
             }
         ],

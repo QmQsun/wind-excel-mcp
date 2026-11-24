@@ -11,9 +11,9 @@ license layer.
 from __future__ import annotations
 
 from ..core.converter import ensure_wind_codes
-from ..core.exceptions import FormulaError
+from ..core.exceptions import FormulaError, FormulaTimeout
 from ..core.excel_app import get_session
-from ..core.formula import build_wss_formula, evaluate_spill
+from ..core.formula import build_wss_formula, evaluate_grid
 from ..core.validators import validate_wind_codes
 from ..models.inputs import EstimatesInput
 from ..utils import default_trade_date
@@ -53,25 +53,26 @@ def handle_estimates(params: EstimatesInput) -> list[dict]:
     fields = west_fields
     # H10 is the WSS anchor (see dates.py anchor partition) — A1 shares
     # calc-chain context with WSD's prior spill and hangs at 'Fetching...'.
-    rows = evaluate_spill(
-        formula,
-        address="H10",
-        expected_rows=max(20, len(codes) + 5),
-        expected_cols=len(fields) + 2,
-        timeout_s=45.0,
-        session=get_session(),
-    )
+    try:
+        rows = evaluate_grid(
+            formula,
+            address="H10",
+            n_rows=len(codes),
+            n_cols=len(fields),
+            timeout_s=15.0,  # A-share consensus answers in ~1s
+            session=get_session(),
+        )
+    except FormulaTimeout:
+        raise FormulaError(
+            formula,
+            "Wind returned no consensus data for any requested code within "
+            "15s. west_* fields come back empty for HK and US codes on this "
+            "account (verified 2026-11-24: 0700.HK, AAPL.O); A-share codes work.",
+        )
 
-    # WSS spills (N_codes × N_fields) with no code column — align by index
-    out = []
-    for i, code in enumerate(codes):
-        if i >= len(rows):
-            break
-        r = rows[i]
-        if not r:
-            continue
-        d = {"code": code}
-        for j, f in enumerate(fields):
-            d[f] = _safe_num(r[j] if j < len(r) else None)
-        out.append(d)
-    return out
+    # One row per requested code, aligned by position; a code Wind has no
+    # consensus for (HK/US) is returned with all-None fields.
+    return [
+        {"code": code, **{f: _safe_num(rows[i][j]) for j, f in enumerate(fields)}}
+        for i, code in enumerate(codes)
+    ]

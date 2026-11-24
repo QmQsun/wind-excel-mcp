@@ -359,3 +359,102 @@ def test_edb_codes_mixed_valid_and_invalid_fail_loudly():
     from wind_excel_mcp.core.validators import validate_edb_codes
     with pytest.raises(ValueError, match="S0031550X"):
         validate_edb_codes("S0031550,S0031550X")
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Options are a ParamArray: one quoted arg per key=value pair
+# ──────────────────────────────────────────────────────────────────────────────
+
+
+def test_dispatcher_formulas_split_joined_options():
+    from wind_excel_mcp.core.formula import (
+        build_tdays_formula, build_tdayscount_formula, build_wss_formula,
+    )
+    assert build_wss_formula("000338.SZ", "tot_oper_rev", "rptDate=20241231;rptType=1") == (
+        '=WSS("000338.SZ","tot_oper_rev","rptDate=20241231","rptType=1")'
+    )
+    assert build_tdays_formula("2024-01-01", "2025-12-31", "Period=Q;Days=Alldays") == (
+        '=TDAYS("2024-01-01","2025-12-31","Period=Q","Days=Alldays")'
+    )
+    assert build_tdayscount_formula("2026-04-01", "2026-04-30", "") == (
+        '=TDAYSCOUNT("2026-04-01","2026-04-30","")'
+    )
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# WSD with rptType= spills values only (no date column)
+# ──────────────────────────────────────────────────────────────────────────────
+
+
+def _historical(monkeypatch, wsd_rows, tdays_rows):
+    from wind_excel_mcp.handlers import historical
+    from wind_excel_mcp.models.inputs import HistoricalInput
+
+    def fake_spill(formula, **kwargs):
+        return tdays_rows if formula.startswith("=TDAYS") else wsd_rows
+
+    monkeypatch.setattr(historical, "evaluate_spill", fake_spill)
+    monkeypatch.setattr(historical, "get_session", lambda: None)
+    return historical.handle_historical(HistoricalInput(
+        codes="000338.SZ", fields="tot_oper_rev,net_profit_is",
+        begin_date="2024-01-01", end_date="2024-06-30",
+        options="Period=Q;Days=Alldays;unit=1;rptType=1",
+    ))
+
+
+def test_wsd_dateless_spill_gets_dates_from_tdays(monkeypatch):
+    from datetime import datetime
+    out = _historical(
+        monkeypatch,
+        wsd_rows=[[56380162567.06, 3344691407.26, None], [112489707254.78, 7373775746.26, None]],
+        tdays_rows=[[datetime(2024, 3, 31), None], [datetime(2024, 6, 30), None]],
+    )
+    assert out == [
+        {"date": "2024-03-31", "tot_oper_rev": 56380162567.06, "net_profit_is": 3344691407.26},
+        {"date": "2024-06-30", "tot_oper_rev": 112489707254.78, "net_profit_is": 7373775746.26},
+    ]
+
+
+def test_wsd_dateless_spill_row_mismatch_raises(monkeypatch):
+    from datetime import datetime
+    with pytest.raises(ValueError, match="without a date column"):
+        _historical(
+            monkeypatch,
+            wsd_rows=[[1.0, 2.0, None], [3.0, 4.0, None]],
+            tdays_rows=[[datetime(2024, 3, 31), None]],
+        )
+
+
+def test_wsd_normal_spill_untouched(monkeypatch):
+    from datetime import datetime
+    out = _historical(
+        monkeypatch,
+        wsd_rows=[[datetime(2024, 3, 29), 1.0, 2.0]],
+        tdays_rows=[],
+    )
+    assert out == [{"date": "2024-03-29", "tot_oper_rev": 1.0, "net_profit_is": 2.0}]
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Tool inputs: unknown params rejected; start_* accepted as begin_*
+# ──────────────────────────────────────────────────────────────────────────────
+
+
+def test_inputs_accept_start_date_alias():
+    from wind_excel_mcp.models.inputs import MacroInput, MinuteBarsInput
+    assert MacroInput(codes="M0017126", start_date="2025-01-01").begin_date == "2025-01-01"
+    assert MinuteBarsInput(
+        codes="600519.SH", start_time="2026-11-24 09:30:00"
+    ).begin_time == "2026-11-24 09:30:00"
+
+
+def test_inputs_reject_unknown_and_conflicting_params():
+    from wind_excel_mcp.models.inputs import MacroInput
+    with pytest.raises(ValidationError):
+        MacroInput(codes="M0017126", frequency="M")
+    with pytest.raises(ValidationError, match="not both"):
+        MacroInput(codes="M0017126", start_date="2025-01-01", begin_date="2025-02-01")
+    # start_date is not an alias on tools that have no begin_date
+    with pytest.raises(ValidationError):
+        SnapshotInput(codes="600519.SH", fields="close", start_date="2025-01-01")
+

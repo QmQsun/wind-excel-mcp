@@ -335,6 +335,74 @@ def evaluate_spill(
 
 
 @_serialized
+def evaluate_grid(
+    formula: str,
+    *,
+    address: str,
+    n_rows: int,
+    n_cols: int,
+    timeout_s: float = 45.0,
+    session: Optional[ExcelSession] = None,
+) -> list[list[Any]]:
+    """Evaluate a formula that fills a KNOWN-size grid; return all of it.
+
+    For WSS: one row per code, one column per field. `evaluate_spill` is wrong
+    for that shape on two counts (both verified live 2026-11-24):
+
+      - it trims at the first fully-empty row, so one code Wind has nothing
+        for silently dropped every code AFTER it;
+      - it waits on the anchor cell only, so when the FIRST code was the empty
+        one the whole call timed out although later rows had data.
+
+    Here the fixed box is read as is (empty rows stay, as None), and the result
+    is ready once any cell holds data and two consecutive reads agree.
+    """
+    sess = session or get_session()
+    sht = sess.scratch
+    sess.clear_scratch()
+    with sess.manual_calc():
+        cell = write_cell(sht, address, formula)
+        sess.calculate_full()
+
+    box = sht.range(
+        (cell.row, cell.column),
+        (cell.row + n_rows - 1, cell.column + n_cols - 1),
+    )
+    time.sleep(0.3)  # CalculateFull is async; let the first values land
+    deadline = time.monotonic() + timeout_s
+    interval = 0.2
+    last: Any = None
+    while time.monotonic() < deadline:
+        try:
+            text = cell.api.Text
+            grid = box.options(ndim=2).value
+        except Exception as e:
+            logger.debug("Grid read transient failure: %s", e)
+            time.sleep(interval)
+            continue
+        if _classify_cell_text(text) == "error":
+            raise FormulaError(formula, text)
+        cells = [v for row in grid for v in row]
+        pending = any(
+            isinstance(v, str) and v.strip() and _classify_cell_text(v) == "pending"
+            for v in cells
+        )
+        has_data = any(v is not None and v != "" for v in cells)
+        if has_data and not pending:
+            if grid == last:
+                return [list(r) for r in grid]
+            last = grid
+        else:
+            last = None
+        time.sleep(interval)
+        interval = min(interval * 1.5, 1.0)
+    raise FormulaTimeout(
+        f"No cell of the {n_rows}x{n_cols} result grid at {cell.address} was "
+        f"filled within {timeout_s}s (formula: {formula})"
+    )
+
+
+@_serialized
 def evaluate_edb_spill(
     comment_blob: str,
     *,
@@ -382,6 +450,11 @@ def evaluate_edb_spill(
         if err.startswith("error:"):
             raise FormulaError("=edb()", err)
 
+    # A healthy =edb() cell shows "Wind". A bare "Error!" with nothing beside
+    # it means the Excel instance is broken, not that the code is bad.
+    if block and block[0] and block[0][0] == "Error!":
+        raise FormulaError("=edb()", "Error!")
+
     if len(block) < 1 + label_rows:
         return {}, []
     metadata = {}
@@ -405,6 +478,17 @@ def _q(s: str) -> str:
     return '"' + s.replace('"', '""') + '"'
 
 
+def _option_args(options: str) -> list[str]:
+    """Split a `";"`-joined options string into one quoted arg per pair.
+
+    Wind's dispatcher UDFs take options as a ParamArray; a joined string with
+    more than one pair is ignored or rejected (WSD and TDAYS ignore it, see
+    build_wsd_formula). Always at least one arg, so the formula shape is stable.
+    """
+    opts = [p.strip() for p in (options or "").split(";") if p.strip()]
+    return [_q(p) for p in opts] or [_q("")]
+
+
 def build_wsd_formula(
     codes: str | list[str],
     fields: str | list[str],
@@ -422,12 +506,7 @@ def build_wsd_formula(
     """
     c = ",".join(codes) if isinstance(codes, list) else codes
     f = ",".join(fields) if isinstance(fields, list) else fields
-    args = [_q(c), _q(f), _q(begin), _q(end)]
-    opts = [p.strip() for p in (options or "").split(";") if p.strip()]
-    if opts:
-        args.extend(_q(p) for p in opts)
-    else:
-        args.append(_q(""))
+    args = [_q(c), _q(f), _q(begin), _q(end)] + _option_args(options)
     return "=WSD(" + ",".join(args) + ")"
 
 
@@ -436,10 +515,10 @@ def build_wss_formula(
     fields: str | list[str],
     options: str = "",
 ) -> str:
-    """`=WSS(codes, fields, options)`."""
+    """`=WSS(codes, fields, opt1, opt2, …)` — options split like WSD."""
     c = ",".join(codes) if isinstance(codes, list) else codes
     f = ",".join(fields) if isinstance(fields, list) else fields
-    return f'=WSS({_q(c)},{_q(f)},{_q(options)})'
+    return "=WSS(" + ",".join([_q(c), _q(f)] + _option_args(options)) + ")"
 
 
 def build_wset_formula(
@@ -480,8 +559,9 @@ def build_wset_formula(
 
 
 def build_tdays_formula(begin: str, end: str = "", options: str = "") -> str:
-    """`=TDAYS(begin, end, options)`."""
-    return f'=TDAYS({_q(begin)},{_q(end)},{_q(options)})'
+    """`=TDAYS(begin, end, opt1, opt2, …)` — options split like WSD (a joined
+    "Period=Q;Days=Alldays" was ignored and returned daily trading days)."""
+    return "=TDAYS(" + ",".join([_q(begin), _q(end)] + _option_args(options)) + ")"
 
 
 def build_tdaysoffset_formula(offset: int, begin: str = "", options: str = "") -> str:
@@ -499,8 +579,8 @@ def build_tdaysoffset_formula(offset: int, begin: str = "", options: str = "") -
 
 
 def build_tdayscount_formula(begin: str, end: str = "", options: str = "") -> str:
-    """`=TDAYSCOUNT(begin, end, options)`."""
-    return f'=TDAYSCOUNT({_q(begin)},{_q(end)},{_q(options)})'
+    """`=TDAYSCOUNT(begin, end, opt1, opt2, …)` — options split like WSD."""
+    return "=TDAYSCOUNT(" + ",".join([_q(begin), _q(end)] + _option_args(options)) + ")"
 
 
 def build_rtd_formula(code: str, field: str, server: str = "wdf.rtq") -> str:

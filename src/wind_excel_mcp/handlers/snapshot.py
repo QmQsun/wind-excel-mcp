@@ -18,7 +18,7 @@ from typing import Any
 from ..core.converter import ensure_wind_codes
 from ..core.excel_app import get_session
 from ..core.field_expander import expand_fields
-from ..core.formula import _classify_cell_text, build_wss_formula, evaluate_spill
+from ..core.formula import _classify_cell_text, build_wss_formula, evaluate_grid
 from ..core.validators import validate_wind_codes
 from ..models.inputs import SnapshotInput
 from ..utils import default_trade_date
@@ -87,29 +87,20 @@ def handle_snapshot(params: SnapshotInput) -> list[dict]:
     # Anchor at a deep cell — A1 routinely shares calc-chain context with
     # WSD's prior spill and hangs at 'Fetching...' indefinitely. Empirically
     # H10 with a ClearAll-wiped scratch sheet evaluates within a second.
-    rows = evaluate_spill(
+    rows = evaluate_grid(
         formula,
         address="H10",
-        expected_rows=max(20, len(codes) + 5),
-        expected_cols=len(fields) + 1,  # WSS spills field values only, no code col
+        n_rows=len(codes),
+        n_cols=len(fields),
         timeout_s=45.0,
         session=sess,
     )
-    if not rows:
-        return []
 
-    # Wind Excel WSS spills a (N_codes × N_fields) grid with NO code column —
-    # the row position implicitly maps to the input code order. Align by index.
-    out: list[dict] = []
-    for i, code in enumerate(codes):
-        if i >= len(rows):
-            break
-        r = rows[i]
-        if not r:
-            continue
-        d: dict[str, Any] = {"code": code}
-        for j, f in enumerate(fields):
-            v = r[j] if j < len(r) else None
-            d[f] = _safe_num(v)
-        out.append(d)
-    return out
+    # Wind Excel WSS fills a (N_codes × N_fields) grid with NO code column —
+    # the row position maps to the input code order. Every requested code gets
+    # a row; a code Wind has nothing for comes back with all-None fields
+    # rather than disappearing (and taking the codes after it with it).
+    return [
+        {"code": code, **{f: _safe_num(rows[i][j]) for j, f in enumerate(fields)}}
+        for i, code in enumerate(codes)
+    ]

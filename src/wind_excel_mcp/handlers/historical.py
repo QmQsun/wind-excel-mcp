@@ -26,7 +26,12 @@ from typing import Any
 from ..core.converter import ensure_wind_codes
 from ..core.excel_app import get_session
 from ..core.field_expander import expand_fields
-from ..core.formula import _classify_cell_text, build_wsd_formula, evaluate_spill
+from ..core.formula import (
+    _classify_cell_text,
+    build_tdays_formula,
+    build_wsd_formula,
+    evaluate_spill,
+)
 from ..core.validators import validate_date_range, validate_wind_codes
 from ..models.inputs import HistoricalInput
 
@@ -93,6 +98,9 @@ def handle_historical(params: HistoricalInput) -> list[dict]:
     if len(codes) > 1:
         return _assemble_multi_code(rows, codes, fields, params, sess)
 
+    if not any(r and _is_date_cell(r[0]) for r in rows):
+        rows = _attach_date_spine(rows, params, sess)
+
     out: list[dict] = []
     for r in rows:
         if not r or r[0] is None:
@@ -104,6 +112,46 @@ def handle_historical(params: HistoricalInput) -> list[dict]:
             d[h] = _safe_num(val)
         out.append(d)
     return out
+
+
+def _is_date_cell(v: Any) -> bool:
+    if isinstance(v, (datetime, date)):
+        return True
+    return isinstance(v, str) and len(v) >= 8 and v[:4].isdigit() and v[4] in "-/"
+
+
+def _attach_date_spine(
+    rows: list[list[Any]], params: HistoricalInput, sess: Any
+) -> list[list[Any]]:
+    """Prepend dates to a WSD spill that came back WITHOUT a date column.
+
+    With `rptType=` in the options (quarterly financials), Wind spills the
+    field values only. Treating column 0 as the date shifted every field one
+    column left and returned a revenue figure as the "date" (verified live
+    2026-11-24). The row axis still follows Period/Days, so TDAYS over the
+    same range with those options reproduces it; a row-count mismatch raises
+    instead of returning misaligned data.
+    """
+    axis_opts = ";".join(
+        p.strip() for p in (params.options or "").split(";")
+        if p.strip().lower().startswith(("period=", "days=", "tradingcalendar="))
+    )
+    block = evaluate_spill(
+        build_tdays_formula(params.begin_date, params.end_date, axis_opts),
+        address="J10",
+        expected_rows=_MAX_WSD_ROWS,
+        expected_cols=2,
+        timeout_s=30.0,
+        session=sess,
+    )
+    dates = [r[0] for r in block if r and r[0] is not None]
+    if len(dates) != len(rows):
+        raise ValueError(
+            f"WSD returned {len(rows)} rows without a date column, but the "
+            f"date axis for the same range/options has {len(dates)}. Cannot "
+            "align values to dates; narrow the range or query one field per call."
+        )
+    return [[d] + list(r) for d, r in zip(dates, rows)]
 
 
 def _assemble_multi_code(

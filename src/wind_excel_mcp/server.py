@@ -59,7 +59,7 @@ from .handlers.minute_bars import handle_minute_bars
 from .handlers.ticks import handle_ticks
 from .handlers.realtime import handle_realtime
 from .handlers.dataset import handle_dataset
-from .handlers.macro import handle_macro
+from .handlers.macro import format_macro_result, handle_macro
 from .handlers.sector import handle_sector_series, handle_sector_snapshot
 from .handlers.screening import handle_screen, handle_dynamic_screen
 from .handlers.estimates import handle_estimates
@@ -136,15 +136,17 @@ async def wind_get_dataset(params: DatasetInput) -> str:
 
 @mcp.tool()
 async def wind_get_macro(params: MacroInput) -> str:
-    """Macro indicators (EDB).
+    """Wind EDB series (macro and industry indicators) by indicator ID.
 
-    Supported via the wizard-format comment-payload trick: =edb() reads its
-    parameters from cell.Comment.Text, which we encode as a base64 ZIP of the
-    Wind EDB JSON schema. Each requested code gets its own =edb() spill block
-    on the scratch sheet; results merged by date.
+    Returns the date-indexed data plus a per-code report: status (ok / empty /
+    no_permission / quota / skipped / parse_error / excel_error / error),
+    Wind's indicator name, unit, source, row count and date range. Check the
+    report: a failed code is a null column in the data. JSON shape:
+    {"data": [{"date", <code>: value, ...}], "codes": {<code>: {...}}}.
+    A quota status means the account-wide EDB limit is hit: stop calling.
     """
-    data = await run_in_excel_thread(handle_macro, params)
-    return format_response(data, params.response_format.value)
+    result = await run_in_excel_thread(handle_macro, params)
+    return format_macro_result(result, params.response_format.value)
 
 
 @mcp.tool()

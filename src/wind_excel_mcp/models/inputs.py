@@ -5,11 +5,38 @@ Every tool has a corresponding input model that validates parameters
 and provides clear descriptions for the MCP tool schema.
 """
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from .enums import ResponseFormat, Periodicity, BarInterval, DayType, TradingCalendar
 
 
-class SnapshotInput(BaseModel):
+# Callers reach for start_date/start_time by habit; the fields are begin_*.
+_ALIASES = {"start_date": "begin_date", "start_time": "begin_time"}
+
+
+class _Input(BaseModel):
+    """Base for all tool inputs.
+
+    Unknown parameters are rejected. They used to be dropped silently, so a
+    call with `start_date=` ran on the default window and returned the wrong
+    range with no error.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_start_aliases(cls, data):
+        if isinstance(data, dict):
+            for alias, name in _ALIASES.items():
+                if alias in data and name in cls.model_fields:
+                    if name in data:
+                        raise ValueError(f"Pass either {name} or {alias}, not both.")
+                    data = {**data, name: data[alias]}
+                    del data[alias]
+        return data
+
+
+class SnapshotInput(_Input):
     """Input for wind_get_snapshot (WSS)."""
 
     codes: str | list[str] = Field(
@@ -31,7 +58,7 @@ class SnapshotInput(BaseModel):
     response_format: ResponseFormat = Field(default=ResponseFormat.MARKDOWN)
 
 
-class HistoricalInput(BaseModel):
+class HistoricalInput(_Input):
     """Input for wind_get_historical (WSD)."""
 
     codes: str | list[str] = Field(
@@ -60,7 +87,7 @@ class HistoricalInput(BaseModel):
         return self
 
 
-class MinuteBarsInput(BaseModel):
+class MinuteBarsInput(_Input):
     """Input for wind_get_minute_bars (WSI)."""
 
     codes: str | list[str] = Field(..., description="Security codes.")
@@ -78,7 +105,7 @@ class MinuteBarsInput(BaseModel):
     response_format: ResponseFormat = Field(default=ResponseFormat.MARKDOWN)
 
 
-class TicksInput(BaseModel):
+class TicksInput(_Input):
     """Input for wind_get_ticks (WST)."""
 
     codes: str = Field(..., description="Single security code. e.g. '600030.SH'")
@@ -91,7 +118,7 @@ class TicksInput(BaseModel):
     response_format: ResponseFormat = Field(default=ResponseFormat.MARKDOWN)
 
 
-class RealtimeInput(BaseModel):
+class RealtimeInput(_Input):
     """Input for wind_get_realtime (WSQ)."""
 
     codes: str | list[str] = Field(..., description="Security codes.")
@@ -102,7 +129,7 @@ class RealtimeInput(BaseModel):
     response_format: ResponseFormat = Field(default=ResponseFormat.MARKDOWN)
 
 
-class DatasetInput(BaseModel):
+class DatasetInput(_Input):
     """Input for wind_get_dataset (WSET)."""
 
     table_name: str = Field(
@@ -126,7 +153,7 @@ class DatasetInput(BaseModel):
     response_format: ResponseFormat = Field(default=ResponseFormat.MARKDOWN)
 
 
-class MacroInput(BaseModel):
+class MacroInput(_Input):
     """Input for wind_get_macro (EDB)."""
 
     codes: str | list[str] = Field(
@@ -149,11 +176,9 @@ class MacroInput(BaseModel):
     names: str | list[str] | None = Field(
         default=None,
         description=(
-            "Chinese catalog name(s) for each EDB code (one per code, "
-            "comma-separated or list), e.g. '中国:GDP:现价:当季值'. STRONGLY "
-            "recommended: Wind's WDF.dll parses it as metadata, and some "
-            "indicators (verified live: M5567876) return 'Parse data error' "
-            "without it — pass freqs too for those."
+            "Optional. Leave unset: Wind then resolves each indicator's catalog "
+            "name itself and returns it in the per-code report. Pass names (one "
+            "per code) only to force specific labels."
         ),
     )
     units: str | list[str] | None = Field(
@@ -170,7 +195,7 @@ class MacroInput(BaseModel):
     response_format: ResponseFormat = Field(default=ResponseFormat.MARKDOWN)
 
 
-class SectorSeriesInput(BaseModel):
+class SectorSeriesInput(_Input):
     """Input for wind_get_sector_series (WSES)."""
 
     codes: str | list[str] = Field(
@@ -190,7 +215,7 @@ class SectorSeriesInput(BaseModel):
         return self
 
 
-class SectorSnapshotInput(BaseModel):
+class SectorSnapshotInput(_Input):
     """Input for wind_get_sector_snapshot (WSEE)."""
 
     codes: str | list[str] = Field(..., description="Sector codes.")
@@ -205,7 +230,7 @@ class SectorSnapshotInput(BaseModel):
         return self
 
 
-class ScreenInput(BaseModel):
+class ScreenInput(_Input):
     """Input for wind_run_screen (WEQS)."""
 
     filter_name: str = Field(
@@ -214,7 +239,7 @@ class ScreenInput(BaseModel):
     response_format: ResponseFormat = Field(default=ResponseFormat.MARKDOWN)
 
 
-class DynamicScreenInput(BaseModel):
+class DynamicScreenInput(_Input):
     """Input for wind_dynamic_screen (WSS+WSET composite)."""
 
     universe: str = Field(
@@ -259,7 +284,7 @@ class DynamicScreenInput(BaseModel):
         return self
 
 
-class EstimatesInput(BaseModel):
+class EstimatesInput(_Input):
     """Input for wind_get_estimates."""
 
     codes: str | list[str] = Field(..., description="Security codes.")
@@ -287,7 +312,7 @@ class EstimatesInput(BaseModel):
     response_format: ResponseFormat = Field(default=ResponseFormat.MARKDOWN)
 
 
-class HoldersInput(BaseModel):
+class HoldersInput(_Input):
     """Input for wind_get_holders."""
 
     codes: str | list[str] = Field(..., description="Security codes.")
@@ -299,7 +324,7 @@ class HoldersInput(BaseModel):
     response_format: ResponseFormat = Field(default=ResponseFormat.MARKDOWN)
 
 
-class StockConnectInput(BaseModel):
+class StockConnectInput(_Input):
     """Input for wind_get_stock_connect."""
 
     codes: str | list[str] | None = Field(
@@ -320,7 +345,7 @@ class StockConnectInput(BaseModel):
     response_format: ResponseFormat = Field(default=ResponseFormat.MARKDOWN)
 
 
-class EventCalendarInput(BaseModel):
+class EventCalendarInput(_Input):
     """Input for wind_get_calendar."""
 
     event_type: str = Field(
@@ -336,7 +361,7 @@ class EventCalendarInput(BaseModel):
     response_format: ResponseFormat = Field(default=ResponseFormat.MARKDOWN)
 
 
-class TradingDaysInput(BaseModel):
+class TradingDaysInput(_Input):
     """Input for wind_get_trading_days (tdays)."""
 
     begin_date: str = Field(..., description="Start date. Supports date macros.")
@@ -347,7 +372,7 @@ class TradingDaysInput(BaseModel):
     response_format: ResponseFormat = Field(default=ResponseFormat.MARKDOWN)
 
 
-class DateOffsetInput(BaseModel):
+class DateOffsetInput(_Input):
     """Input for wind_get_date_offset (tdaysoffset)."""
 
     offset: int = Field(..., description="Offset value. >0 forward, <0 backward.")
@@ -358,7 +383,7 @@ class DateOffsetInput(BaseModel):
     response_format: ResponseFormat = Field(default=ResponseFormat.MARKDOWN)
 
 
-class DaysCountInput(BaseModel):
+class DaysCountInput(_Input):
     """Input for wind_get_days_count (tdayscount)."""
 
     begin_date: str = Field(..., description="Start date.")
@@ -370,7 +395,7 @@ class DaysCountInput(BaseModel):
 
 # === Composite Tools ===
 
-class CompanyProfileInput(BaseModel):
+class CompanyProfileInput(_Input):
     """Input for wind_company_profile."""
 
     codes: str = Field(
@@ -382,7 +407,7 @@ class CompanyProfileInput(BaseModel):
 
 # === Portfolio Tools ===
 
-class PortfolioReportInput(BaseModel):
+class PortfolioReportInput(_Input):
     """Input for wind_portfolio_report (WPF)."""
 
     product_name: str = Field(
@@ -406,7 +431,7 @@ class PortfolioReportInput(BaseModel):
     response_format: ResponseFormat = Field(default=ResponseFormat.MARKDOWN)
 
 
-class PortfolioSnapshotInput(BaseModel):
+class PortfolioSnapshotInput(_Input):
     """Input for wind_portfolio_snapshot (WPS)."""
 
     portfolio_name: str = Field(
@@ -426,7 +451,7 @@ class PortfolioSnapshotInput(BaseModel):
     response_format: ResponseFormat = Field(default=ResponseFormat.MARKDOWN)
 
 
-class PortfolioSeriesInput(BaseModel):
+class PortfolioSeriesInput(_Input):
     """Input for wind_portfolio_series (WPD)."""
 
     portfolio_name: str = Field(
