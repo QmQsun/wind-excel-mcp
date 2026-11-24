@@ -156,6 +156,7 @@ def handle_macro(params: MacroInput) -> list[dict]:
             except (TypeError, ValueError):
                 logger.warning("EDB %s: non-numeric value %r at %r skipped",
                                code, v, d)
+        logger.info("EDB %s metadata: %s", code, metadata)
         metadata_by_code[code] = metadata
         per_code_series[code] = series
 
