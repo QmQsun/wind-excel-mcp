@@ -413,6 +413,8 @@ def evaluate_edb_spill(
     timeout_s: float = 60.0,
     session: Optional[ExcelSession] = None,
     clear_before: bool = True,
+    expected_id: Optional[str] = None,
+    settle_timeout_s: float = 20.0,
 ) -> tuple[dict[str, str], list[list[Any]]]:
     """Drive `=edb()` with a comment payload; return (metadata, data_rows).
 
@@ -437,35 +439,59 @@ def evaluate_edb_spill(
         sess.calculate_full()
     poll_until_ready(cell, timeout_s=timeout_s, initial_wait=network_wait_s)
 
-    block = read_spill_region(
-        sht, cell, max_rows=expected_rows, max_cols=2
-    )
+    # The anchor turning "Wind" does NOT mean the result is there: Wind writes
+    # the label and data rows asynchronously, sometimes seconds later. Reading
+    # right away returned "empty" for codes that have data — and the late
+    # write then landed in the scratch of the NEXT call, which returned it
+    # under the wrong code (verified live 2026-11-25). So wait for the label
+    # rows, require their 指标ID to be the code we asked for, and only then
+    # read the data once its length has stopped changing.
+    deadline = time.monotonic() + settle_timeout_s
+    last_len = -1
+    foreign_id = None
+    while True:
+        block = read_spill_region(sht, cell, max_rows=expected_rows, max_cols=2)
 
-    # WDF.dll writes errors into col B of the formula cell row, e.g.
-    #   ['Wind', 'error:Parse data error']
-    #   ['Wind', 'error:无此数据权限']
-    # When that happens there's no metadata or data; surface as FormulaError.
-    if block and len(block[0]) > 1 and isinstance(block[0][1], str):
-        err = block[0][1]
-        if err.startswith("error:"):
-            raise FormulaError("=edb()", err)
+        # A healthy =edb() cell shows "Wind". A bare "Error!" with nothing
+        # beside it means the Excel instance is broken, not that the code is bad.
+        if block and block[0] and block[0][0] == "Error!":
+            raise FormulaError("=edb()", "Error!")
+        # WDF.dll writes errors into col B of the formula cell row, e.g.
+        #   ['Wind', 'error:Parse data error'] / ['Wind', 'error:无此数据权限']
+        if block and len(block[0]) > 1 and isinstance(block[0][1], str):
+            err = block[0][1]
+            if err.startswith("error:"):
+                raise FormulaError("=edb()", err)
 
-    # A healthy =edb() cell shows "Wind". A bare "Error!" with nothing beside
-    # it means the Excel instance is broken, not that the code is bad.
-    if block and block[0] and block[0][0] == "Error!":
-        raise FormulaError("=edb()", "Error!")
+        if len(block) >= 1 + label_rows:
+            metadata = {}
+            for row in block[1 : 1 + label_rows]:
+                k = str(row[0]) if row and row[0] is not None else ""
+                v = str(row[1]) if len(row) > 1 and row[1] is not None else ""
+                if k:
+                    metadata[k] = v
+            got_id = metadata.get("指标ID", "")
+            if expected_id and got_id and got_id != expected_id:
+                foreign_id = got_id  # another query's late write; keep waiting
+            elif len(block) == last_len:
+                data = block[1 + label_rows :]
+                data = [r for r in data
+                        if len(r) >= 2 and r[0] is not None and r[1] is not None]
+                return metadata, data
+            else:
+                last_len = len(block)
 
-    if len(block) < 1 + label_rows:
-        return {}, []
-    metadata = {}
-    for row in block[1 : 1 + label_rows]:
-        k = str(row[0]) if row and row[0] is not None else ""
-        v = str(row[1]) if len(row) > 1 and row[1] is not None else ""
-        if k:
-            metadata[k] = v
-    data = block[1 + label_rows :]
-    data = [r for r in data if len(r) >= 2 and r[0] is not None and r[1] is not None]
-    return metadata, data
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.4)
+
+    if foreign_id:
+        raise FormulaError(
+            "=edb()",
+            f"result region holds indicator {foreign_id}, not the requested "
+            f"{expected_id} (a late write from an earlier query)",
+        )
+    return {}, []
 
 
 # ──────────────────────────────────────────────────────────────────────────────

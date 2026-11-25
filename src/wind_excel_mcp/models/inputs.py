@@ -188,8 +188,8 @@ class MacroInput(_Input):
     freqs: int | list[int] | None = Field(
         default=None,
         description=(
-            "Optional Wind frequency code(s) per code. Quarterly observed = 5, "
-            "monthly typically 4, weekly 3, daily 2. Leave as None for auto-detect."
+            "Optional, rarely needed. Wind frequency code(s) per code as written by "
+            "the terminal's own export: 1=daily, 3=weekly, 4=monthly, 5=quarterly."
         ),
     )
     response_format: ResponseFormat = Field(default=ResponseFormat.MARKDOWN)

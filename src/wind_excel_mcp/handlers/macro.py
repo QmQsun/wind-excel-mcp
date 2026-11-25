@@ -78,6 +78,19 @@ _QUOTA_MARK = "使用量已超限"
 _INSTANCE_BROKEN = "Error!"
 
 
+# Wind writes an =edb() result relative to the cell that asked for it, even
+# after that cell was cleared. Rotating the anchor column per evaluation keeps
+# a late write from an earlier query out of the region the next one reads.
+_ANCHOR_COLS = ("A", "E", "I", "M", "Q", "U", "Y", "AC")
+_anchor_seq = 0
+
+
+def _next_anchor() -> str:
+    global _anchor_seq
+    _anchor_seq += 1
+    return _ANCHOR_COLS[_anchor_seq % len(_ANCHOR_COLS)] + "1"
+
+
 def _classify_error(msg: str) -> str:
     if _QUOTA_MARK in msg:
         return "quota"
@@ -86,6 +99,8 @@ def _classify_error(msg: str) -> str:
         return "no_permission"
     if "Parse data error" in msg:
         return "parse_error"
+    if "not the requested" in msg:
+        return "stale_result"
     if _INSTANCE_BROKEN in msg:
         return "excel_error"
     return "error"
@@ -108,16 +123,17 @@ def _fetch_one(blob: str, code: str, sess):
         try:
             metadata, data = evaluate_edb_spill(
                 blob,
-                address="A1",
+                address=_next_anchor(),
                 expected_rows=_MAX_EDB_ROWS,
                 clear_before=True,
                 session=sess,
+                expected_id=code,
             )
             return metadata, data, sess
         except Exception as e:
             msg = str(e)
-            if "Parse data error" in msg and attempt < 3:
-                logger.warning("EDB %s attempt %d hit transient parse error — "
+            if ("Parse data error" in msg or "not the requested" in msg) and attempt < 3:
+                logger.warning("EDB %s attempt %d hit a transient error — "
                                "retrying", code, attempt)
                 time.sleep(1.0)
                 continue
