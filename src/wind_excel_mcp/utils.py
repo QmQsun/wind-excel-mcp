@@ -76,6 +76,18 @@ def normalize_date(date_str: str) -> str:
     return date_str
 
 
+def excel_serial_to_date(v):
+    """Excel date serial -> date, for cells read before Wind applied a date
+    format (the value is then a bare number such as 46318.0). Anything that
+    is not a plausible serial is returned unchanged."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return v
+    if not 20000 <= v <= 80000:  # 1954 .. 2119
+        return v
+    from datetime import date
+    return date(1899, 12, 30) + timedelta(days=int(v))
+
+
 def validate_wind_code(code: str) -> bool:
     """Basic validation of Wind security code format."""
     if not code or "." not in code:

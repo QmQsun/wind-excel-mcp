@@ -315,6 +315,8 @@ def evaluate_spill(
     timeout_s: float = 60.0,
     session: Optional[ExcelSession] = None,
     clear_before: bool = True,
+    settle_timeout_s: float = 6.0,
+    incomplete=None,
 ) -> list[list[Any]]:
     """Write `formula` to scratch, calc, read the spill region.
 
@@ -329,9 +331,24 @@ def evaluate_spill(
         cell = write_cell(sht, address, formula)
         sess.calculate_full()
     poll_until_ready(cell, timeout_s=timeout_s)
-    return read_spill_region(
+
+    # The anchor being ready does not mean the whole spill is. A WSET read
+    # taken right away has come back as one row holding only the anchor value
+    # (verified live 2026-11-25). Return once two reads in a row agree.
+    block = read_spill_region(
         sht, cell, max_rows=expected_rows, max_cols=expected_cols
     )
+    deadline = time.monotonic() + settle_timeout_s
+    while True:
+        time.sleep(0.3)
+        again = read_spill_region(
+            sht, cell, max_rows=expected_rows, max_cols=expected_cols
+        )
+        # `incomplete(block)`: caller's test for a read that cannot be final.
+        settled = again == block and not (incomplete and incomplete(again))
+        if settled or time.monotonic() >= deadline:
+            return again
+        block = again
 
 
 @_serialized

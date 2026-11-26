@@ -34,6 +34,7 @@ from ..core.formula import (
 )
 from ..core.validators import validate_date_range, validate_wind_codes
 from ..models.inputs import HistoricalInput
+from ..utils import excel_serial_to_date
 
 logger = logging.getLogger(__name__)
 
@@ -99,7 +100,14 @@ def handle_historical(params: HistoricalInput) -> list[dict]:
         return _assemble_multi_code(rows, codes, fields, params, sess)
 
     if not any(r and _is_date_cell(r[0]) for r in rows):
-        rows = _attach_date_spine(rows, params, sess)
+        n = len(fields)
+        if any(len(r) > n and r[n] is not None for r in rows):
+            # All field columns are filled AND there is a leading column, so
+            # column 0 is the date after all, read before Wind formatted it
+            # (bare serials). Not a date-less spill.
+            rows = [[excel_serial_to_date(r[0])] + list(r[1:]) for r in rows]
+        else:
+            rows = _attach_date_spine(rows, params, sess)
 
     out: list[dict] = []
     for r in rows:
@@ -151,6 +159,11 @@ def _attach_date_spine(
             f"date axis for the same range/options has {len(dates)}. Cannot "
             "align values to dates; narrow the range or query one field per call."
         )
+    # If column 0, read as date serials, IS this date axis, the spill did carry
+    # dates (just not yet formatted); prepending would shift every field.
+    as_dates = [excel_serial_to_date(r[0]) for r in rows]
+    if all(isinstance(a, date) and _to_iso(a) == _to_iso(d) for a, d in zip(as_dates, dates)):
+        return [[a] + list(r[1:]) for a, r in zip(as_dates, rows)]
     return [[d] + list(r) for d, r in zip(dates, rows)]
 
 

@@ -27,9 +27,12 @@ from ..core.formula import (
     evaluate_spill,
 )
 from ..models.inputs import DateOffsetInput, DaysCountInput, TradingDaysInput
+from ..utils import excel_serial_to_date
 
 
 def _to_iso(v: Any) -> str:
+    # A date cell read before Wind formatted it is a bare serial (46318.0).
+    v = excel_serial_to_date(v)
     if isinstance(v, datetime):
         return v.strftime("%Y-%m-%d")
     if isinstance(v, date):

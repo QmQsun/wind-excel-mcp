@@ -21,13 +21,18 @@ gets something usable.
 """
 from __future__ import annotations
 
+import logging
 import math
 from datetime import date, datetime
 from typing import Any
 
+from ..core.exceptions import FormulaError
 from ..core.excel_app import get_session
 from ..core.formula import build_wset_formula, evaluate_spill
 from ..models.inputs import DatasetInput
+from ..utils import excel_serial_to_date
+
+logger = logging.getLogger(__name__)
 
 
 # Generous spill room — sectorconstituent for "a001010100" hit ~5500 rows once
@@ -67,6 +72,7 @@ _WSET_HEADERS: dict[str, list[str]] = {
 
 
 def _to_iso(v: Any) -> Any:
+    v = excel_serial_to_date(v)
     if isinstance(v, datetime):
         return v.strftime("%Y-%m-%d")
     if isinstance(v, date):
@@ -94,6 +100,14 @@ def _looks_like_header_row(row: list[Any]) -> bool:
     return n_strings >= max(1, len(row) // 2) and n_numeric == 0
 
 
+def _anchor_only(block: list[list[Any]], known_headers) -> bool:
+    """One row with a single filled cell, for a table known to have several
+    columns: the spill did not happen."""
+    if not known_headers or len(known_headers) < 2 or len(block) != 1:
+        return False
+    return sum(1 for v in block[0] if v is not None and v != "") <= 1
+
+
 def handle_dataset(params: DatasetInput) -> list[dict]:
     # Use the multi-positional form WITH explicit `field=` whenever we know
     # the table's column set — that's how Wind's own wizard generates these,
@@ -112,14 +126,31 @@ def handle_dataset(params: DatasetInput) -> list[dict]:
     # references). Empirically, anchoring at a deep row with ClearAll-cleared
     # surroundings is the most reliable path; A1 with formats from prior
     # calls broadcasts the scalar instead of spilling.
-    block = evaluate_spill(
-        formula,
-        address="B5",
-        expected_rows=_DEFAULT_MAX_ROWS,
-        expected_cols=_DEFAULT_MAX_COLS,
-        timeout_s=120.0,  # WSET can be heavy (sectorconstituent → 5k+ rows)
-        session=sess,
-    )
+    # WSET sometimes fills only the anchor cell instead of spilling the table
+    # (seen live 2026-11-25: a 300-row index came back as one row holding a
+    # bare date). That is never a real table with these columns, so evaluate
+    # again rather than return it.
+    for attempt, anchor in enumerate(("B5", "AG7", "BM9"), start=1):
+        block = evaluate_spill(
+            formula,
+            address=anchor,
+            expected_rows=_DEFAULT_MAX_ROWS,
+            expected_cols=_DEFAULT_MAX_COLS,
+            timeout_s=120.0,  # WSET can be heavy (sectorconstituent → 5k+ rows)
+            session=sess,
+            settle_timeout_s=3.0,
+            incomplete=lambda b: _anchor_only(b, known_headers),
+        )
+        if not _anchor_only(block, known_headers):
+            break
+        logger.warning("WSET %s filled only the anchor cell at %s (attempt %d)",
+                       params.table_name, anchor, attempt)
+    else:
+        raise FormulaError(
+            formula,
+            "Wind filled only the first cell instead of the table, 3 times in "
+            "a row. Retry the call.",
+        )
     if not block:
         return []
 

@@ -210,6 +210,75 @@ async def main():
             except Exception as e:
                 record("tdayscount Apr 2026 == 21", False, repr(e))
 
+            # ── 2026-11-24/25 regressions ─────────────────────────────────
+            async def check(name, tool, params, test, timeout=120):
+                try:
+                    res, text, dt = await call(s, tool, dict(params, response_format="json"), timeout)
+                    if res.isError:
+                        record(name, False, f"{dt:.1f}s ERR {text[:160]}")
+                        return
+                    obj = json.loads(text)
+                    record(name, bool(test(obj)), f"{dt:.1f}s {text[:120]}".replace("\n", " "))
+                except Exception as e:
+                    record(name, False, repr(e))
+
+            FIN = "Period=Q;Days=Alldays;unit=1;rptType=1"
+            # 11. WSD with rptType= spills no date column; dates must still be real
+            await check("wsd quarterly financials aligned", "wind_get_historical",
+                        {"codes": "000338.SZ", "fields": "tot_oper_rev,net_profit_is",
+                         "begin_date": "2024-01-01", "end_date": "2024-12-31", "options": FIN},
+                        lambda r: [x["date"] for x in r] == ["2024-03-31", "2024-06-30", "2024-09-30", "2024-12-31"]
+                        and r[-1]["tot_oper_rev"] > r[-1]["net_profit_is"] > 1e9)
+            # 12. joined options reach Wind (rptDate financial fields via WSS)
+            await check("wss financial fields with rptDate", "wind_get_snapshot",
+                        {"codes": "000338.SZ,600519.SH", "fields": "tot_oper_rev,net_profit_is",
+                         "options": "rptDate=20241231;rptType=1;unit=1"},
+                        lambda r: len(r) == 2 and all(x["tot_oper_rev"] > 1e10 for x in r))
+            # 13. a code Wind has nothing for must not drop the codes after it
+            await check("wss keeps codes after an empty one", "wind_get_snapshot",
+                        {"codes": "600519.SH,999999.SH,000338.SZ", "fields": "close"},
+                        lambda r: [x["code"] for x in r] == ["600519.SH", "999999.SH", "000338.SZ"]
+                        and r[1]["close"] is None and r[2]["close"] > 0)
+            await check("estimates: null row for HK, data for A", "wind_get_estimates",
+                        {"codes": "0700.HK,600519.SH"},
+                        lambda r: len(r) == 2 and r[0]["west_eps_fy1"] is None and r[1]["west_eps_fy1"] > 0)
+            # 14. TDAYS honours Period= (options split)
+            await check("tdays weekly", "wind_get_trading_days",
+                        {"begin_date": "2026-10-01", "end_date": "2026-10-30", "period": "W"},
+                        lambda r: r == ["2026-10-09", "2026-10-16", "2026-10-23", "2026-10-30"])
+            # 15. date cells read before formatting are serials, not dates
+            await check("date offset returns an ISO date", "wind_get_date_offset",
+                        {"offset": -20, "begin_date": "2026-11-20"},
+                        lambda r: r == "2026-10-23")
+            # 16. WSET returns the table, not just its first cell
+            await check("wset csi300 has 300 rows", "wind_get_dataset",
+                        {"table_name": "indexconstituent", "options": "date=2026-11-20;windcode=000300.SH"},
+                        lambda r: len(r) == 300 and r[0]["wind_code"])
+            # 17. start_date alias, unknown params rejected
+            await check("macro accepts start_date", "wind_get_macro",
+                        {"codes": "M0017126", "start_date": "2026-06-01", "end_date": "2026-10-31"},
+                        lambda r: r["codes"]["M0017126"]["first_date"] == "2026-06-30")
+            try:
+                res, text, dt = await call(s, "wind_get_macro", {"codes": "M0017126", "frequency": "M"})
+                record("unknown parameter rejected", bool(res.isError) and "frequency" in text, text[:120])
+            except Exception as e:
+                record("unknown parameter rejected", False, repr(e))
+            # 18. back-to-back EDB calls must each return their OWN indicator
+            want = {"M0000610": "中国:贸易差额:当月值", "M0000612": "中国:CPI:当月同比",
+                    "M0017126": "中国:制造业PMI", "S0031550": "波罗的海干散货指数(BDI)"}
+            try:
+                got = {}
+                for _ in range(2):
+                    for code in want:
+                        res, text, dt = await call(s, "wind_get_macro", {
+                            "codes": code, "begin_date": "2025-11-25", "response_format": "json"})
+                        got.setdefault(code, set()).add(
+                            "ERR" if res.isError else json.loads(text)["codes"][code]["name"])
+                ok = all(got[c] == {n} for c, n in want.items())
+                record("edb sequential calls keep their own data", ok, str(got)[:200])
+            except Exception as e:
+                record("edb sequential calls keep their own data", False, repr(e))
+
     print("\n" + "=" * 60, flush=True)
     fails = [r for r in RESULTS if r[1] == "FAIL"]
     for name, status, detail in RESULTS:
